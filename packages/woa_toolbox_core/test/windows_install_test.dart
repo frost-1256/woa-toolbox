@@ -213,6 +213,13 @@ void main() {
     expect(joined, contains('nointegritychecks on'));
     expect(joined, contains('recoveryenabled No'));
     expect(joined, contains('bootstatuspolicy IgnoreAllFailures'));
+    // ホストテンプレート由来の毒値は deletevalue で落とす。
+    expect(joined, contains('/deletevalue {default} isolatedcontext'));
+    expect(joined, contains('/deletevalue {default} flightsigning'));
+    expect(joined, contains('/deletevalue {default} allowedinmemorysettings'));
+    // 毒値の削除は BCD の設定値より後（bcdboot 直後の掃除として）。
+    expect(idx('/deletevalue {default} isolatedcontext'),
+        greaterThan(idx('bootstatuspolicy')));
     expect(joined, contains(r'\Windows\System32\winload.efi'));
     // 仕上げ修復で状態が直っている。
     expect(runner.generalizationState, 7);

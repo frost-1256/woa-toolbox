@@ -34,7 +34,7 @@ class OfflineHive {
     if (_loaded) return;
     final r = await runner.run('reg', ['load', 'HKLM\\$mountName', hiveFile]);
     if (!r.ok) {
-      throw StateError('SYSTEM ハイブのロードに失敗しました: ${r.stderrText}');
+      throw StateError('ハイブのロードに失敗しました ($hiveFile): ${r.stderrText}');
     }
     _loaded = true;
   }
@@ -73,6 +73,54 @@ class OfflineHive {
     );
     final m = pattern.firstMatch(r.stdoutText);
     return m == null ? null : int.parse(m.group(1)!, radix: 16);
+  }
+
+  /// REG_BINARY 値を読む。無い場合は null。
+  Future<List<int>?> queryBinary(String relKey, String valueName) async {
+    final r = await runner.run('reg', ['query', key(relKey), '/v', valueName]);
+    if (!r.ok) return null;
+    final pattern = RegExp(
+      '^\\s+${RegExp.escape(valueName)}\\s+REG_BINARY\\s+([0-9a-fA-F]+)',
+      multiLine: true,
+    );
+    final m = pattern.firstMatch(r.stdoutText);
+    if (m == null) return null;
+    final hex = m.group(1)!;
+    if (hex.length.isOdd) return null;
+    return [
+      for (var i = 0; i < hex.length; i += 2)
+        int.parse(hex.substring(i, i + 2), radix: 16),
+    ];
+  }
+
+  /// REG_BINARY を書き、読み戻して一致を確認する。不一致は StateError。
+  Future<void> setBinaryVerified(
+      String relKey, String valueName, List<int> value) async {
+    final hex =
+        value.map((b) => b.toRadixString(16).padLeft(2, '0')).join().toUpperCase();
+    final r = await runner.run('reg', [
+      'add',
+      key(relKey),
+      '/v',
+      valueName,
+      '/t',
+      'REG_BINARY',
+      '/d',
+      hex,
+      '/f',
+    ]);
+    if (!r.ok) {
+      throw StateError('$relKey\\$valueName の書き込みに失敗しました: ${r.stderrText}');
+    }
+    final back = await queryBinary(relKey, valueName);
+    if (back == null || back.length != value.length) {
+      throw StateError('$relKey\\$valueName の読み戻し検証に失敗しました');
+    }
+    for (var i = 0; i < value.length; i++) {
+      if (back[i] != value[i]) {
+        throw StateError('$relKey\\$valueName の読み戻し検証に失敗しました');
+      }
+    }
   }
 
   /// REG_SZ 値を読む。無い場合は null（空文字列は '' を返す）。

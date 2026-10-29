@@ -97,7 +97,7 @@ class _TroubleshootPageState extends State<TroubleshootPage> {
         title: const Text('選択した問題を修復します'),
         content: Text(
           '${ids.length} 件の修復をオフラインで適用します。\n\n'
-          '・SYSTEM ハイブは編集前に自動バックアップされます\n'
+          '・SYSTEM / SAM ハイブは編集前に自動バックアップされます\n'
           '・各値は書き込み後に読み戻して検証されます\n'
           '・OOBE 完了扱い（ChildCompletion）は、アカウント未作成の'
           'ままログオン画面へ進む場合があります\n\n'

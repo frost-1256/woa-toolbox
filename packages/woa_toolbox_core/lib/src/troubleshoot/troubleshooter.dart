@@ -41,6 +41,7 @@ abstract final class IssueId {
   static const qci2cStart = 'qci2c_start';
   static const subsystemConfigFlags = 'subsystem_configflags';
   static const bcdSettings = 'bcd_settings';
+  static const pwdLastSet = 'pwd_last_set';
 }
 
 /// Gadget で見えている Windows インストールをオフライン診断し、
@@ -85,9 +86,15 @@ class Troubleshooter {
   String get _hiveFile =>
       _join(winDir, ['Windows', 'System32', 'config', 'SYSTEM']);
 
+  String get _samFile =>
+      _join(winDir, ['Windows', 'System32', 'config', 'SAM']);
+
   String get _bcdFile => _join(espDir, ['EFI', 'Microsoft', 'Boot', 'BCD']);
 
   OfflineHive _hive() => OfflineHive(runner: runner, hiveFile: _hiveFile);
+
+  OfflineHive _samHive() => OfflineHive(
+      runner: runner, hiveFile: _samFile, mountName: 'WOA_OFF_SAM');
 
   void _precondition() {
     if (!hostIsWindows) {
@@ -116,8 +123,104 @@ class Troubleshooter {
     _precondition();
     final hive = _hive();
     final findings = await hive.session(() => _diagnoseWithHive(hive));
+    if (await File(_samFile).exists()) {
+      final sam = _samHive();
+      findings.add(await sam.session(() => _checkPwdLastSet(sam)));
+    }
     findings.add(await _checkBcd());
     return TroubleshootReport(findings: findings, notes: await _logNotes());
+  }
+
+  /// SAM の各ユーザー（RID 1000 以降）の F 値 +0x18（PwdLastSet）が
+  /// ゼロだと、初回サインインでパスワード変更を強制され、unattend の
+  /// AutoAdminLogon が止まる（実機で実証済み）。chntpw のクリアでは
+  /// 直らない（時刻を打たないため）ので、現在時刻の FILETIME を書く。
+  Future<Finding> _checkPwdLastSet(OfflineHive sam) async {
+    const title = 'パスワード設定時刻（PwdLastSet）';
+    final affected = await _pwdLastSetZeroUsers(sam);
+    if (affected == null) {
+      return const Finding(
+        id: IssueId.pwdLastSet,
+        title: title,
+        status: FindingStatus.unknown,
+        detail: 'SAM のユーザー情報を読めませんでした',
+        fixable: false,
+      );
+    }
+    if (affected.isEmpty) {
+      return const Finding(
+        id: IssueId.pwdLastSet,
+        title: title,
+        status: FindingStatus.ok,
+        detail: 'PwdLastSet は全ユーザー設定済みです',
+        fixable: false,
+      );
+    }
+    return Finding(
+      id: IssueId.pwdLastSet,
+      title: title,
+      status: FindingStatus.detected,
+      detail:
+          'PwdLastSet=0 のユーザー: ${affected.join(', ')}（初回サインインでパスワード変更を強制されます）',
+      fixable: true,
+    );
+  }
+
+  /// PwdLastSet がゼロの通常ユーザー名一覧。SAM が読めない場合は null。
+  Future<List<String>?> _pwdLastSetZeroUsers(OfflineHive sam) async {
+    final rids = await sam.subkeys(r'Domains\Account\Users');
+    final affected = <String>[];
+    var parsed = 0;
+    for (final rid in rids) {
+      final ridValue = int.tryParse(rid, radix: 16);
+      if (ridValue == null || ridValue < 0x3E8) continue;
+      final f = await sam
+          .queryBinary('Domains\\Account\\Users\\$rid', 'F');
+      if (f == null || f.length < 0x20) continue;
+      parsed++;
+      final isZero = f.sublist(0x18, 0x20).every((b) => b == 0);
+      if (isZero) affected.add(await _samUserName(sam, rid) ?? 'RID $rid');
+    }
+    return parsed == 0 ? null : affected;
+  }
+
+  /// SAM の V 値からユーザー名を読む（+0x0C: 名前オフセット（+0xCC 起点）、
+  /// +0x10: 名前長（バイト）、本体は UTF-16LE）。読めない場合は null。
+  Future<String?> _samUserName(OfflineHive sam, String rid) async {
+    final v = await sam.queryBinary('Domains\\Account\\Users\\$rid', 'V');
+    if (v == null || v.length < 0x14) return null;
+    int u32(int at) =>
+        v[at] | (v[at + 1] << 8) | (v[at + 2] << 16) | (v[at + 3] << 24);
+    final nameOff = u32(0x0C);
+    final nameLen = u32(0x10);
+    final start = 0xCC + nameOff;
+    if (nameLen == 0 || start + nameLen > v.length) return null;
+    final units = <int>[];
+    for (var i = 0; i + 1 < nameLen; i += 2) {
+      units.add(v[start + i] | (v[start + i + 1] << 8));
+    }
+    return String.fromCharCodes(units);
+  }
+
+  Future<void> _fixPwdLastSet(OfflineHive sam) async {
+    final rids = await sam.subkeys(r'Domains\Account\Users');
+    // FILETIME: 1601-01-01 起点の 100 ナノ秒単位。
+    final filetime =
+        (DateTime.now().toUtc().millisecondsSinceEpoch + 11644473600000) *
+            10000;
+    for (final rid in rids) {
+      final ridValue = int.tryParse(rid, radix: 16);
+      if (ridValue == null || ridValue < 0x3E8) continue;
+      final key = 'Domains\\Account\\Users\\$rid';
+      final f = await sam.queryBinary(key, 'F');
+      if (f == null || f.length < 0x20) continue;
+      if (!f.sublist(0x18, 0x20).every((b) => b == 0)) continue;
+      final patched = [...f];
+      for (var i = 0; i < 8; i++) {
+        patched[0x18 + i] = (filetime >> (8 * i)) & 0xFF;
+      }
+      await sam.setBinaryVerified(key, 'F', patched);
+    }
   }
 
   Future<Finding> _checkGeneralization(OfflineHive hive) async {
@@ -266,8 +369,16 @@ class Troubleshooter {
     );
   }
 
+  /// ホストテンプレート由来で混入すると初回ブートを止めうる BCD 値
+  /// （実機の最小構成で削除が検証済み）。
+  static const bcdToxicValues = [
+    'isolatedcontext',
+    'flightsigning',
+    'allowedinmemorysettings',
+  ];
+
   Future<Finding> _checkBcd() async {
-    const title = 'BCD 設定（recoveryenabled / bootstatuspolicy）';
+    const title = 'BCD 設定（recoveryenabled / bootstatuspolicy / 毒値）';
     if (!await File(_bcdFile).exists()) {
       return const Finding(
         id: IssueId.bcdSettings,
@@ -320,12 +431,18 @@ class Troubleshooter {
     final ignoreFailures =
         RegExp(r'bootstatuspolicy\s+IgnoreAllFailures', caseSensitive: false)
             .hasMatch(out);
-    if (recoveryOff && ignoreFailures) {
+    final toxicPresent = bcdToxicValues
+        .where((name) =>
+            RegExp('^\\s*$name\\s', multiLine: true, caseSensitive: false)
+                .hasMatch(out))
+        .toList();
+    if (recoveryOff && ignoreFailures && toxicPresent.isEmpty) {
       return const Finding(
         id: IssueId.bcdSettings,
         title: title,
         status: FindingStatus.ok,
-        detail: 'recoveryenabled=No / bootstatuspolicy=IgnoreAllFailures です',
+        detail:
+            'recoveryenabled=No / bootstatuspolicy=IgnoreAllFailures / 毒値なし です',
         fixable: false,
       );
     }
@@ -334,7 +451,7 @@ class Troubleshooter {
       title: title,
       status: FindingStatus.detected,
       detail:
-          'recoveryenabled=${recoveryOff ? 'No' : 'Yes/未設定'} / bootstatuspolicy=${ignoreFailures ? 'IgnoreAllFailures' : '未設定（失敗時に WinRE へ落ちます）'}',
+          'recoveryenabled=${recoveryOff ? 'No' : 'Yes/未設定'} / bootstatuspolicy=${ignoreFailures ? 'IgnoreAllFailures' : '未設定（失敗時に WinRE へ落ちます）'} / 毒値=${toxicPresent.isEmpty ? 'なし' : toxicPresent.join(', ')}',
       fixable: true,
     );
   }
@@ -395,7 +512,8 @@ class Troubleshooter {
   }) async {
     _precondition();
     final hive = _hive();
-    final needsHive = ids.any((i) => i != IssueId.bcdSettings);
+    final needsHive =
+        ids.any((i) => i != IssueId.bcdSettings && i != IssueId.pwdLastSet);
     if (needsHive) {
       final backupPath = await hive.backup();
       onProgress('SYSTEM ハイブをバックアップしました: $backupPath');
@@ -434,6 +552,18 @@ class Troubleshooter {
         }
       });
     }
+    if (ids.contains(IssueId.pwdLastSet) && await File(_samFile).exists()) {
+      final sam = _samHive();
+      final backupPath = await sam.backup();
+      onProgress('SAM ハイブをバックアップしました: $backupPath');
+      await sam.session(() async {
+        final f = await _checkPwdLastSet(sam);
+        if (f.status == FindingStatus.detected) {
+          await _fixPwdLastSet(sam);
+          onProgress('PwdLastSet を現在時刻に修正しました');
+        }
+      });
+    }
     if (ids.contains(IssueId.bcdSettings)) {
       final bcd = await _checkBcd();
       if (bcd.status == FindingStatus.detected) {
@@ -443,7 +573,7 @@ class Troubleshooter {
         await File(_bcdFile).copy(backupPath);
         onProgress('BCD をバックアップしました: $backupPath');
         await _fixBcd();
-        onProgress('BCD の recoveryenabled / bootstatuspolicy を修正しました');
+        onProgress('BCD の recoveryenabled / bootstatuspolicy / 毒値を修正しました');
       }
     }
     return diagnose();
@@ -473,6 +603,11 @@ class Troubleshooter {
 
     await setBcd('recoveryenabled', 'No');
     await setBcd('bootstatuspolicy', 'IgnoreAllFailures');
+    // 毒値は存在する場合だけ落とす（無い場合のエラーは正常系として無視）。
+    for (final name in bcdToxicValues) {
+      await runner
+          .run('bcdedit', ['/store', _bcdFile, '/deletevalue', '{default}', name]);
+    }
     // 書き込み後の読み戻し検証: 再度列挙して detected のままなら失敗扱い
     // （UI の表示どおり「各値は書き込み後に読み戻して検証」する）。
     final after = await _checkBcd();

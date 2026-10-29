@@ -25,6 +25,9 @@ class _RegRunner implements CommandRunner {
   bool bcdRecoveryOff = false;
   bool bcdIgnoreFailures = false;
 
+  /// {default} に残っている BCD 毒値。
+  final Set<String> bcdToxic = {};
+
   /// 実機の bcdedit 出力に合わせた {default} の device 表記。
   String bcdDevice = 'partition=R:';
 
@@ -86,6 +89,7 @@ class _RegRunner implements CommandRunner {
 
   CommandResult _bcdedit(List<String> a) {
     if (a.contains('/enum')) {
+      final toxic = bcdToxic.map((n) => '${n.padRight(24)}Yes').join('\n');
       return _ok('''
 Windows Boot Loader
 -------------------
@@ -95,6 +99,7 @@ path                    \\Windows\\System32\\winload.efi
 osdevice                $bcdDevice
 recoveryenabled         ${bcdRecoveryOff ? 'No' : 'Yes'}
 ${bcdIgnoreFailures ? 'bootstatuspolicy        IgnoreAllFailures' : ''}
+$toxic
 ''');
     }
     if (a.contains('/set')) {
@@ -104,6 +109,10 @@ ${bcdIgnoreFailures ? 'bootstatuspolicy        IgnoreAllFailures' : ''}
       if (name == 'bootstatuspolicy' && value == 'IgnoreAllFailures') {
         bcdIgnoreFailures = true;
       }
+      return _ok();
+    }
+    if (a.contains('/deletevalue')) {
+      bcdToxic.remove(a.last);
       return _ok();
     }
     return _ok();
@@ -181,6 +190,59 @@ void main() {
 
   Finding byId(TroubleshootReport rep, String id) =>
       rep.findings.firstWhere((f) => f.id == id);
+
+  const samMount = r'HKLM\WOA_OFF_SAM';
+
+  String hexOf(List<int> bytes) => bytes
+      .map((b) => b.toRadixString(16).padLeft(2, '0'))
+      .join()
+      .toUpperCase();
+
+  /// SAM の F 値（176 バイト）。PwdLastSet は +0x18 の 8 バイト。
+  List<int> samF({required bool pwdSet}) {
+    final f = List<int>.filled(176, 0);
+    if (pwdSet) f[0x18] = 0x40;
+    return f;
+  }
+
+  /// SAM の V 値。名前は +0xCC 起点、オフセット/長は +0x0C/+0x10。
+  List<int> samV(String name) {
+    final units = name.codeUnits;
+    final v = List<int>.filled(0xCC + units.length * 2, 0);
+    void put32(int at, int x) {
+      for (var i = 0; i < 4; i++) {
+        v[at + i] = (x >> (8 * i)) & 0xFF;
+      }
+    }
+
+    put32(0x0C, 0);
+    put32(0x10, units.length * 2);
+    for (var i = 0; i < units.length; i++) {
+      v[0xCC + i * 2] = units[i] & 0xFF;
+      v[0xCC + i * 2 + 1] = (units[i] >> 8) & 0xFF;
+    }
+    return v;
+  }
+
+  Future<void> writeSamFile() =>
+      File(join(winDir, r'Windows\System32\config\SAM')).writeAsBytes([4, 5]);
+
+  _RegRunner samRunner({required bool haruPwdSet}) => _RegRunner(
+        values: {
+          '$samMount\\Domains\\Account\\Users\\000003E8': {
+            'F': ['REG_BINARY', hexOf(samF(pwdSet: haruPwdSet))],
+            'V': ['REG_BINARY', hexOf(samV('haru'))],
+          },
+          // ビルトイン Administrator (RID 500) は PwdLastSet=0 でも対象外。
+          '$samMount\\Domains\\Account\\Users\\000001F4': {
+            'F': ['REG_BINARY', hexOf(samF(pwdSet: false))],
+            'V': ['REG_BINARY', hexOf(samV('Administrator'))],
+          },
+        },
+        subkeyMap: {
+          '$samMount\\Domains\\Account\\Users': ['000001F4', '000003E8'],
+        },
+      );
 
   test('壊れたイメージ: 全項目が検出される', () async {
     final rep = await shooter(brokenRunner()).diagnose();
@@ -345,5 +407,69 @@ void main() {
         .where((e) => e.path.contains('.bak-'))
         .length;
     expect(bcdBackups, 0);
+  });
+
+  test('BCD: 毒値が残っていると検出され、修復で削除される', () async {
+    final runner = brokenRunner()
+      ..bcdRecoveryOff = true
+      ..bcdIgnoreFailures = true;
+    runner.bcdToxic.addAll(['isolatedcontext', 'flightsigning']);
+    var rep = await shooter(runner).diagnose();
+    expect(byId(rep, IssueId.bcdSettings).status, FindingStatus.detected);
+    expect(byId(rep, IssueId.bcdSettings).detail, contains('isolatedcontext'));
+
+    rep = await shooter(runner).applyFixes(
+      {IssueId.bcdSettings},
+      onProgress: (_) {},
+    );
+    expect(byId(rep, IssueId.bcdSettings).status, FindingStatus.ok);
+    expect(runner.bcdToxic, isEmpty);
+    expect(
+        runner.calls
+            .any((c) => c.contains('/deletevalue {default} isolatedcontext')),
+        isTrue);
+  });
+
+  test('SAM: PwdLastSet=0 の通常ユーザーを検出する（ビルトインは対象外）', () async {
+    await writeSamFile();
+    final rep = await shooter(samRunner(haruPwdSet: false)).diagnose();
+    final f = byId(rep, IssueId.pwdLastSet);
+    expect(f.status, FindingStatus.detected);
+    expect(f.detail, contains('haru'));
+    expect(f.detail, isNot(contains('Administrator')));
+  });
+
+  test('SAM: 修復で PwdLastSet が書かれ、SAM のバックアップが作られる', () async {
+    await writeSamFile();
+    final runner = samRunner(haruPwdSet: false);
+    final rep = await shooter(runner).applyFixes(
+      {IssueId.pwdLastSet},
+      onProgress: (_) {},
+    );
+    expect(byId(rep, IssueId.pwdLastSet).status, FindingStatus.ok);
+    final fHex =
+        runner.values['$samMount\\Domains\\Account\\Users\\000003E8']!['F']![1];
+    // +0x18..0x1F（hex 文字列では 48..64 文字目）が非ゼロになっている。
+    expect(fHex.substring(0x18 * 2, 0x20 * 2), isNot('0000000000000000'));
+    // ビルトインの F は変更されていない。
+    final adminHex =
+        runner.values['$samMount\\Domains\\Account\\Users\\000001F4']!['F']![1];
+    expect(adminHex.substring(0x18 * 2, 0x20 * 2), '0000000000000000');
+    final samBackups = await Directory(join(winDir, r'Windows\System32\config'))
+        .list()
+        .where((e) => e.path.contains('SAM.bak-'))
+        .length;
+    expect(samBackups, 1);
+  });
+
+  test('SAM: 全ユーザー設定済みなら ok', () async {
+    await writeSamFile();
+    final rep = await shooter(samRunner(haruPwdSet: true)).diagnose();
+    expect(byId(rep, IssueId.pwdLastSet).status, FindingStatus.ok);
+  });
+
+  test('SAM ファイルが無いイメージでは PwdLastSet 項目自体が出ない', () async {
+    final rep = await shooter(brokenRunner()).diagnose();
+    expect(rep.findings.any((f) => f.id == IssueId.pwdLastSet), isFalse);
   });
 }

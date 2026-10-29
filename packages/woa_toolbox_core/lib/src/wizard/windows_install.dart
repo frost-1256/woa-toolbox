@@ -213,6 +213,17 @@ class WindowsInstallWizard {
       await setEntry('{default}', 'nointegritychecks', 'on');
       await setEntry('{default}', 'recoveryenabled', 'No');
       await setEntry('{default}', 'bootstatuspolicy', 'IgnoreAllFailures');
+      // ホストテンプレート由来で混入する毒値を落とす（実機の最小構成で
+      // 検証済み）。要素が無い場合は bcdedit がエラーになるが、
+      // 「無い」こと自体が正常系なので失敗は無視する。
+      Future<void> deleteEntry(String id, String name) async {
+        await runner
+            .run('bcdedit', ['/store', store, '/deletevalue', id, name]);
+      }
+
+      await deleteEntry('{default}', 'isolatedcontext');
+      await deleteEntry('{default}', 'flightsigning');
+      await deleteEntry('{default}', 'allowedinmemorysettings');
     } catch (_) {
       // 構築のどこかで失敗したら、退避した旧 BCD を正規パスへ戻す。
       // 旧 BCD を退避したまま失敗すると ESP が起動不能になるため（H3）。
