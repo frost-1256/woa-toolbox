@@ -24,6 +24,7 @@ class _RegRunner implements CommandRunner {
   final List<String> calls = [];
   bool bcdRecoveryOff = false;
   bool bcdIgnoreFailures = false;
+  bool bcdDebug = true;
 
   /// {default} に残っている BCD 毒値。
   final Set<String> bcdToxic = {};
@@ -98,6 +99,7 @@ device                  $bcdDevice
 path                    \\Windows\\System32\\winload.efi
 osdevice                $bcdDevice
 recoveryenabled         ${bcdRecoveryOff ? 'No' : 'Yes'}
+debug                   ${bcdDebug ? 'Yes' : 'No'}
 ${bcdIgnoreFailures ? 'bootstatuspolicy        IgnoreAllFailures' : ''}
 $toxic
 ''');
@@ -109,6 +111,7 @@ $toxic
       if (name == 'bootstatuspolicy' && value == 'IgnoreAllFailures') {
         bcdIgnoreFailures = true;
       }
+      if (name == 'debug' && value == 'No') bcdDebug = false;
       return _ok();
     }
     if (a.contains('/deletevalue')) {
@@ -170,12 +173,23 @@ void main() {
           '$mount\\ControlSet001\\Enum\\ACPI\\QCOM0A1B\\2&daba3ff&0': {
             'ConfigFlags': ['REG_DWORD', '0'],
           },
+          '$mount\\ControlSet001\\Enum\\ACPI\\VEN_QCOM&DEV_0A36&SUBSYS_IDP07325&REV_0118\\0':
+              {
+            'ConfigFlags': ['REG_DWORD', '0'],
+          },
+          '$mount\\ControlSet001\\Control\\Power\\User\\PowerSchemes\\381b4222-f694-41f0-9685-ff5bb260df2e\\54533251-82be-4824-96c1-47b60b740d00\\5d76a2ca-e8c0-402f-a133-2158492d58ad':
+              {
+            'ACSettingIndex': ['REG_DWORD', '1'],
+            'DCSettingIndex': ['REG_DWORD', '0'],
+          },
         },
         subkeyMap: {
           '$mount\\ControlSet001\\Enum\\ACPI\\QCOM0A1E': ['2&daba3ff&0'],
           '$mount\\ControlSet001\\Enum\\ACPI\\QCOM0A1B': ['2&daba3ff&0'],
           '$mount\\ControlSet001\\Enum\\ACPI\\QCOM0A1C': <String>[],
           '$mount\\ControlSet001\\Enum\\ACPI\\QCOM0AB0': <String>[],
+          '$mount\\ControlSet001\\Enum\\ACPI\\VEN_QCOM&DEV_0A36&SUBSYS_IDP07325&REV_0118':
+              ['0'],
         },
       );
 
@@ -253,6 +267,9 @@ void main() {
     expect(byId(rep, IssueId.qci2cStart).status, FindingStatus.detected);
     expect(
         byId(rep, IssueId.subsystemConfigFlags).status, FindingStatus.detected);
+    expect(
+        byId(rep, IssueId.processorIdleDisable).status, FindingStatus.detected);
+    expect(byId(rep, IssueId.gpuConfigFlags).status, FindingStatus.detected);
     expect(byId(rep, IssueId.bcdSettings).status, FindingStatus.detected);
     expect(rep.notes.any((n) => n.contains('ft3680.log なし')), isTrue);
   });
@@ -267,6 +284,8 @@ void main() {
         IssueId.qcTreeStart,
         IssueId.qci2cStart,
         IssueId.subsystemConfigFlags,
+        IssueId.processorIdleDisable,
+        IssueId.gpuConfigFlags,
         IssueId.bcdSettings,
       },
       onProgress: progress.add,
@@ -277,6 +296,8 @@ void main() {
       IssueId.qcTreeStart,
       IssueId.qci2cStart,
       IssueId.subsystemConfigFlags,
+      IssueId.processorIdleDisable,
+      IssueId.gpuConfigFlags,
       IssueId.bcdSettings,
     ]) {
       expect(byId(rep, id).status, FindingStatus.ok, reason: id);
@@ -293,12 +314,59 @@ void main() {
         .where((e) => e.path.contains('.bak-'))
         .length;
     expect(bcdBackups, 1);
-    // QSM だけ 1、ADSP は 0 のまま（finalize の意味どおり）。
+    // サブシステムは全て 1（無効化）。旧 finalize の「Audio DSP は 0」は
+    // 現在の実態と逆（有効化は起動時 BugCheck 0x0A）なので 1 になる。
     expect(
         runner.values[
                 '$mount\\ControlSet001\\Enum\\ACPI\\QCOM0A1E\\2&daba3ff&0']![
             'ConfigFlags']![1],
         '1');
+    expect(
+        runner.values[
+                '$mount\\ControlSet001\\Enum\\ACPI\\QCOM0A1B\\2&daba3ff&0']![
+            'ConfigFlags']![1],
+        '1');
+    // QcTrEE は 3（手動開始）へ。旧修復の 4（無効）ではない。
+    expect(
+        runner.values['$mount\\ControlSet001\\Services\\QcTrEE']!['Start']![1],
+        '3');
+    // IDLEDISABLE は交流・直流とも 0、GPU は ConfigFlags=1。
+    final idle = runner.values[
+        '$mount\\ControlSet001\\Control\\Power\\User\\PowerSchemes\\381b4222-f694-41f0-9685-ff5bb260df2e\\54533251-82be-4824-96c1-47b60b740d00\\5d76a2ca-e8c0-402f-a133-2158492d58ad']!;
+    expect(idle['ACSettingIndex']![1], '0');
+    expect(idle['DCSettingIndex']![1], '0');
+    expect(
+        runner.values[
+                '$mount\\ControlSet001\\Enum\\ACPI\\VEN_QCOM&DEV_0A36&SUBSYS_IDP07325&REV_0118\\0']![
+            'ConfigFlags']![1],
+        '1');
+    // BCD の debug も No になっている。
+    expect(runner.bcdDebug, isFalse);
+  });
+
+  test('QcTrEE: Start=3 は正常、Start=4 は検出され 3 へ直る', () async {
+    _RegRunner treeRunner(String start) => _RegRunner(
+          values: {
+            '$mount\\ControlSet001\\Services\\QcTrEE': {
+              'Start': ['REG_DWORD', start],
+            },
+          },
+          subkeyMap: const {},
+        );
+    var rep = await shooter(treeRunner('3')).diagnose();
+    expect(byId(rep, IssueId.qcTreeStart).status, FindingStatus.ok);
+
+    final runner = treeRunner('4');
+    rep = await shooter(runner).diagnose();
+    expect(byId(rep, IssueId.qcTreeStart).status, FindingStatus.detected);
+    rep = await shooter(runner).applyFixes(
+      {IssueId.qcTreeStart},
+      onProgress: (_) {},
+    );
+    expect(byId(rep, IssueId.qcTreeStart).status, FindingStatus.ok);
+    expect(
+        runner.values['$mount\\ControlSet001\\Services\\QcTrEE']!['Start']![1],
+        '3');
   });
 
   test('修復は検出項目だけ: 存在しないサービスへ幽霊キーを作らない', () async {
@@ -342,11 +410,17 @@ void main() {
         '$mount\\ControlSet001\\Services\\qci2c': {
           'Start': ['REG_DWORD', '4'],
         },
+        '$mount\\ControlSet001\\Control\\Power\\User\\PowerSchemes\\381b4222-f694-41f0-9685-ff5bb260df2e\\54533251-82be-4824-96c1-47b60b740d00\\5d76a2ca-e8c0-402f-a133-2158492d58ad':
+            {
+          'ACSettingIndex': ['REG_DWORD', '0'],
+          'DCSettingIndex': ['REG_DWORD', '0'],
+        },
       },
       subkeyMap: const {},
     );
     runner.bcdRecoveryOff = true;
     runner.bcdIgnoreFailures = true;
+    runner.bcdDebug = false;
     final rep = await shooter(runner).diagnose();
     expect(byId(rep, IssueId.generalizationState).status, FindingStatus.ok);
     expect(byId(rep, IssueId.oobeIncomplete).status, FindingStatus.ok);
@@ -354,6 +428,9 @@ void main() {
     expect(byId(rep, IssueId.qci2cStart).status, FindingStatus.ok);
     expect(byId(rep, IssueId.subsystemConfigFlags).status,
         FindingStatus.notApplicable);
+    expect(byId(rep, IssueId.processorIdleDisable).status, FindingStatus.ok);
+    expect(
+        byId(rep, IssueId.gpuConfigFlags).status, FindingStatus.notApplicable);
     expect(byId(rep, IssueId.bcdSettings).status, FindingStatus.ok);
   });
 

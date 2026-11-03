@@ -42,6 +42,8 @@ abstract final class IssueId {
   static const subsystemConfigFlags = 'subsystem_configflags';
   static const bcdSettings = 'bcd_settings';
   static const pwdLastSet = 'pwd_last_set';
+  static const processorIdleDisable = 'processor_idle_disable';
+  static const gpuConfigFlags = 'gpu_configflags';
 }
 
 /// Gadget で見えている Windows インストールをオフライン診断し、
@@ -93,8 +95,8 @@ class Troubleshooter {
 
   OfflineHive _hive() => OfflineHive(runner: runner, hiveFile: _hiveFile);
 
-  OfflineHive _samHive() => OfflineHive(
-      runner: runner, hiveFile: _samFile, mountName: 'WOA_OFF_SAM');
+  OfflineHive _samHive() =>
+      OfflineHive(runner: runner, hiveFile: _samFile, mountName: 'WOA_OFF_SAM');
 
   void _precondition() {
     if (!hostIsWindows) {
@@ -111,11 +113,12 @@ class Troubleshooter {
     return <Finding>[
       await _checkGeneralization(hive),
       await _checkOobe(hive),
-      await _checkServiceStart(hive, IssueId.qcTreeStart, 'QcTrEE',
-          'QcTrEE の Start（0=ブート開始は spacewar では早期ブートで落ちる）'),
+      await _checkQcTreeStart(hive),
       await _checkServiceStart(hive, IssueId.qci2cStart, 'qci2c',
           'qci2c の Start（4 以外は WHEA 0x124 のリスク）'),
       await _checkSubsystemConfigFlags(hive),
+      await _checkProcessorIdleDisable(hive),
+      await _checkGpuConfigFlags(hive),
     ];
   }
 
@@ -174,8 +177,7 @@ class Troubleshooter {
     for (final rid in rids) {
       final ridValue = int.tryParse(rid, radix: 16);
       if (ridValue == null || ridValue < 0x3E8) continue;
-      final f = await sam
-          .queryBinary('Domains\\Account\\Users\\$rid', 'F');
+      final f = await sam.queryBinary('Domains\\Account\\Users\\$rid', 'F');
       if (f == null || f.length < 0x20) continue;
       parsed++;
       final isZero = f.sublist(0x18, 0x20).every((b) => b == 0);
@@ -293,6 +295,43 @@ class Troubleshooter {
     );
   }
 
+  /// QcTrEE の Start。現在の実機ベースラインは 3（手動開始）で、
+  /// ブート時に TrEE 鎖が自力で立ち上がり Wi-Fi 等が使える
+  /// （2026-10-31 実測、当時の Start=4 前提は撤回）。
+  /// Start=4（無効）だと鎖が立たず Wi-Fi が死ぬ。Start=0（ブート開始）は
+  /// 早期ブートで落ちた実績がある。どちらも検出して 3 へ直す。
+  Future<Finding> _checkQcTreeStart(OfflineHive hive) async {
+    const title = 'QcTrEE の Start（3=手動開始が現在のベースライン）';
+    final v = await hive.queryDword(r'ControlSet001\Services\QcTrEE', 'Start');
+    if (v == null) {
+      return const Finding(
+        id: IssueId.qcTreeStart,
+        title: title,
+        status: FindingStatus.notApplicable,
+        detail: 'サービス QcTrEE が存在しません（未注入）',
+        fixable: false,
+      );
+    }
+    if (v == 3) {
+      return const Finding(
+        id: IssueId.qcTreeStart,
+        title: title,
+        status: FindingStatus.ok,
+        detail: 'QcTrEE の Start=3（手動開始）です。TrEE 鎖はブート時に自力で立ち上がります',
+        fixable: false,
+      );
+    }
+    return Finding(
+      id: IssueId.qcTreeStart,
+      title: title,
+      status: FindingStatus.detected,
+      detail: v == 4
+          ? 'QcTrEE の Start=4（無効）です。TrEE 鎖が立ち上がらず Wi-Fi 等が使えなくなります'
+          : 'QcTrEE の Start=$v です。現在のベースラインは 3（手動開始）です（0=ブート開始は早期ブートで落ちた実績があります）',
+      fixable: true,
+    );
+  }
+
   Future<Finding> _checkServiceStart(
       OfflineHive hive, String id, String service, String title) async {
     final v =
@@ -324,38 +363,59 @@ class Troubleshooter {
     );
   }
 
-  /// finalize_config 相当: QSM=QCOM0A1E は ConfigFlags=1（無効化）が正。
+  /// 実機の動作ベースライン（2026-11-03 実測）: 対象サブシステムは
+  /// 全て ConfigFlags=1（無効化）が正。QSM はサブシステム起動時の
+  /// 電源再計算でタッチのレールを落とす毒、Audio DSP は有効化すると
+  /// 起動時に BugCheck 0x0A（qcsubsys）になる実績がある（2026-10-31）。
+  /// 旧 finalize の「QSM 以外は 0（有効）」は現在の実態と逆なので使わない。
   static const _subsys = <String, int>{
     'QCOM0A1E': 1, // QSM
-    'QCOM0A1B': 0, // ADSP
-    'QCOM0A1C': 0, // AMSS
-    'QCOM0AB0': 0, // NSP0
+    'QCOM0A1B': 1, // Audio DSP
+    'QCOM0A1C': 1, // AMSS
+    'QCOM0AB0': 1, // NSP0
+  };
+
+  static const _subsysNames = <String, String>{
+    'QCOM0A1E': 'QSM',
+    'QCOM0A1B': 'Audio DSP',
+    'QCOM0A1C': 'AMSS',
+    'QCOM0AB0': 'NSP0',
   };
 
   Future<List<String>> _instances(OfflineHive hive, String devId) =>
       hive.subkeys('ControlSet001\\Enum\\ACPI\\$devId');
 
   Future<Finding> _checkSubsystemConfigFlags(OfflineHive hive) async {
-    const title = 'サブシステム ConfigFlags（QSM のタッチ電源毒）';
-    final qsmInstances = await _instances(hive, 'QCOM0A1E');
-    if (qsmInstances.isEmpty) {
+    const title = 'サブシステム ConfigFlags（全て無効化が現在のベースライン）';
+    var found = false;
+    final bad = <String>[];
+    for (final entry in _subsys.entries) {
+      final instances = await _instances(hive, entry.key);
+      for (final inst in instances) {
+        found = true;
+        final flags = await hive.queryDword(
+            'ControlSet001\\Enum\\ACPI\\${entry.key}\\$inst', 'ConfigFlags');
+        if (flags != entry.value) {
+          bad.add(
+              '${_subsysNames[entry.key]} (${entry.key}) の ConfigFlags=$flags');
+        }
+      }
+    }
+    if (!found) {
       return const Finding(
         id: IssueId.subsystemConfigFlags,
         title: title,
         status: FindingStatus.notApplicable,
-        detail: 'Enum に QSM (QCOM0A1E) がありません（未ブートのイメージでは対象外）',
+        detail: 'Enum に対象サブシステムがありません（未ブートのイメージでは対象外）',
         fixable: false,
       );
     }
-    final flags = await hive.queryDword(
-        'ControlSet001\\Enum\\ACPI\\QCOM0A1E\\${qsmInstances.first}',
-        'ConfigFlags');
-    if (flags == 1) {
+    if (bad.isEmpty) {
       return const Finding(
         id: IssueId.subsystemConfigFlags,
         title: title,
         status: FindingStatus.ok,
-        detail: 'QSM の ConfigFlags=1（無効化済み）です',
+        detail: '対象サブシステムは全て ConfigFlags=1（無効化済み）です',
         fixable: false,
       );
     }
@@ -364,7 +424,99 @@ class Troubleshooter {
       title: title,
       status: FindingStatus.detected,
       detail:
-          'QSM の ConfigFlags=$flags です。QSM が有効だとサブシステム起動時の電源再計算でタッチのレールが落ちます',
+          '${bad.join('、')} です。QSM が有効だと電源再計算でタッチのレールが落ち、Audio DSP の有効化は起動時 BugCheck 0x0A の実績があります',
+      fixable: true,
+    );
+  }
+
+  /// バランス電源スキームの IDLEDISABLE（プロセッサアイドル無効化）の
+  /// 値キー。サブグループは SUB_PROCESSOR、設定は IDLEDISABLE 本体。
+  static const _idleDisableKey =
+      r'ControlSet001\Control\Power\User\PowerSchemes\381b4222-f694-41f0-9685-ff5bb260df2e\54533251-82be-4824-96c1-47b60b740d00\5d76a2ca-e8c0-402f-a133-2158492d58ad';
+
+  /// アイドル無効化（AC/DC のどちらかが 1）は、プロセッサ間割り込みの
+  /// ランデブーデッドロック（BugCheck 0x101）を高確率化する
+  /// （2026-11-02 実機 A-B-A: 無効 3/3 失敗・有効 1/1 通過）。
+  /// 安全ベースラインは交流・直流とも 0（アイドル有効）。
+  Future<Finding> _checkProcessorIdleDisable(OfflineHive hive) async {
+    const title = 'プロセッサアイドル無効化（IDLEDISABLE）';
+    final ac = await hive.queryDword(_idleDisableKey, 'ACSettingIndex');
+    final dc = await hive.queryDword(_idleDisableKey, 'DCSettingIndex');
+    if (ac == null && dc == null) {
+      return const Finding(
+        id: IssueId.processorIdleDisable,
+        title: title,
+        status: FindingStatus.notApplicable,
+        detail: 'バランス スキームの IDLEDISABLE 設定が存在しません',
+        fixable: false,
+      );
+    }
+    if (ac == 0 && dc == 0) {
+      return const Finding(
+        id: IssueId.processorIdleDisable,
+        title: title,
+        status: FindingStatus.ok,
+        detail: 'IDLEDISABLE は交流・直流とも 0（アイドル有効）です',
+        fixable: false,
+      );
+    }
+    if (ac == null || dc == null) {
+      return Finding(
+        id: IssueId.processorIdleDisable,
+        title: title,
+        status: FindingStatus.unknown,
+        detail: 'IDLEDISABLE の片方だけ読めました（交流=$ac / 直流=$dc）',
+        fixable: false,
+      );
+    }
+    return Finding(
+      id: IssueId.processorIdleDisable,
+      title: title,
+      status: FindingStatus.detected,
+      detail:
+          'IDLEDISABLE が交流=$ac / 直流=$dc です。アイドル無効化はランデブーデッドロック（BugCheck 0x101）を高確率化します（実機 A-B-A で実証）',
+      fixable: true,
+    );
+  }
+
+  /// グラフィックスデバイスの Enum 親キー（VEN_QCOM&DEV_ 形式）。
+  static const _gpuEnumParent = r'VEN_QCOM&DEV_0A36&SUBSYS_IDP07325&REV_0118';
+
+  /// グラフィックスは ConfigFlags=1（ブート時オフ）が安全ベースライン。
+  /// ブート時有効だと、表示経路の未解決の不具合でログオン後に凍結する
+  /// （有効化テストは立会い前提で、その都度 1 へ戻す運用）。
+  Future<Finding> _checkGpuConfigFlags(OfflineHive hive) async {
+    const title = 'グラフィックスのブート時状態（ConfigFlags）';
+    final instances = await _instances(hive, _gpuEnumParent);
+    if (instances.isEmpty) {
+      return const Finding(
+        id: IssueId.gpuConfigFlags,
+        title: title,
+        status: FindingStatus.notApplicable,
+        detail: 'Enum にグラフィックスデバイスがありません（未ブートのイメージでは対象外）',
+        fixable: false,
+      );
+    }
+    final bad = <String>[];
+    for (final inst in instances) {
+      final flags = await hive.queryDword(
+          'ControlSet001\\Enum\\ACPI\\$_gpuEnumParent\\$inst', 'ConfigFlags');
+      if (flags != 1) bad.add('インスタンス $inst の ConfigFlags=$flags');
+    }
+    if (bad.isEmpty) {
+      return const Finding(
+        id: IssueId.gpuConfigFlags,
+        title: title,
+        status: FindingStatus.ok,
+        detail: 'グラフィックスは ConfigFlags=1（ブート時オフ）です',
+        fixable: false,
+      );
+    }
+    return Finding(
+      id: IssueId.gpuConfigFlags,
+      title: title,
+      status: FindingStatus.detected,
+      detail: 'グラフィックスの ${bad.join('、')} です。ブート時に有効だと、表示経路の未解決の不具合でログオン後に凍結します',
       fixable: true,
     );
   }
@@ -378,7 +530,7 @@ class Troubleshooter {
   ];
 
   Future<Finding> _checkBcd() async {
-    const title = 'BCD 設定（recoveryenabled / bootstatuspolicy / 毒値）';
+    const title = 'BCD 設定（recoveryenabled / bootstatuspolicy / debug / 毒値）';
     if (!await File(_bcdFile).exists()) {
       return const Finding(
         id: IssueId.bcdSettings,
@@ -431,18 +583,24 @@ class Troubleshooter {
     final ignoreFailures =
         RegExp(r'bootstatuspolicy\s+IgnoreAllFailures', caseSensitive: false)
             .hasMatch(out);
+    // debug=Yes だとカーネルデバッガのトランスポート初期化がホスト待ちに
+    // なり、デバッガを繋がない通常起動が止まる（2026-11-01 実測で既定は
+    // No に変更済み）。debug 行が無い場合は既定の No とみなす。
+    final debugOn =
+        RegExp(r'^\s*debug\s+Yes', multiLine: true, caseSensitive: false)
+            .hasMatch(out);
     final toxicPresent = bcdToxicValues
         .where((name) =>
             RegExp('^\\s*$name\\s', multiLine: true, caseSensitive: false)
                 .hasMatch(out))
         .toList();
-    if (recoveryOff && ignoreFailures && toxicPresent.isEmpty) {
+    if (recoveryOff && ignoreFailures && !debugOn && toxicPresent.isEmpty) {
       return const Finding(
         id: IssueId.bcdSettings,
         title: title,
         status: FindingStatus.ok,
         detail:
-            'recoveryenabled=No / bootstatuspolicy=IgnoreAllFailures / 毒値なし です',
+            'recoveryenabled=No / bootstatuspolicy=IgnoreAllFailures / debug=No / 毒値なし です',
         fixable: false,
       );
     }
@@ -451,7 +609,7 @@ class Troubleshooter {
       title: title,
       status: FindingStatus.detected,
       detail:
-          'recoveryenabled=${recoveryOff ? 'No' : 'Yes/未設定'} / bootstatuspolicy=${ignoreFailures ? 'IgnoreAllFailures' : '未設定（失敗時に WinRE へ落ちます）'} / 毒値=${toxicPresent.isEmpty ? 'なし' : toxicPresent.join(', ')}',
+          'recoveryenabled=${recoveryOff ? 'No' : 'Yes/未設定'} / bootstatuspolicy=${ignoreFailures ? 'IgnoreAllFailures' : '未設定（失敗時に WinRE へ落ちます）'} / debug=${debugOn ? 'Yes（デバッガホスト待ちで通常起動が止まります）' : 'No'} / 毒値=${toxicPresent.isEmpty ? 'なし' : toxicPresent.join(', ')}',
       fixable: true,
     );
   }
@@ -539,15 +697,28 @@ class Troubleshooter {
               onProgress('OOBE を完了扱いにしました（ChildCompletion=3）');
             case IssueId.qcTreeStart:
               await hive.setDwordVerified(
-                  r'ControlSet001\Services\QcTrEE', 'Start', 4);
-              onProgress('QcTrEE の Start を 4 にしました');
+                  r'ControlSet001\Services\QcTrEE', 'Start', 3);
+              onProgress('QcTrEE の Start を 3（手動開始）にしました');
             case IssueId.qci2cStart:
               await hive.setDwordVerified(
                   r'ControlSet001\Services\qci2c', 'Start', 4);
               onProgress('qci2c の Start を 4 にしました');
             case IssueId.subsystemConfigFlags:
               await _fixSubsystemConfigFlags(hive);
-              onProgress('サブシステム ConfigFlags を finalize 相当にしました');
+              onProgress('サブシステム ConfigFlags を全て 1（無効化）にしました');
+            case IssueId.processorIdleDisable:
+              await hive.setDwordVerified(_idleDisableKey, 'ACSettingIndex', 0);
+              await hive.setDwordVerified(_idleDisableKey, 'DCSettingIndex', 0);
+              onProgress('IDLEDISABLE を交流・直流とも 0（アイドル有効）にしました');
+            case IssueId.gpuConfigFlags:
+              for (final inst in await _instances(hive, _gpuEnumParent)) {
+                await hive.setDwordVerified(
+                  'ControlSet001\\Enum\\ACPI\\$_gpuEnumParent\\$inst',
+                  'ConfigFlags',
+                  1,
+                );
+              }
+              onProgress('グラフィックスの ConfigFlags を 1（ブート時オフ）にしました');
           }
         }
       });
@@ -573,7 +744,8 @@ class Troubleshooter {
         await File(_bcdFile).copy(backupPath);
         onProgress('BCD をバックアップしました: $backupPath');
         await _fixBcd();
-        onProgress('BCD の recoveryenabled / bootstatuspolicy / 毒値を修正しました');
+        onProgress(
+            'BCD の recoveryenabled / bootstatuspolicy / debug / 毒値を修正しました');
       }
     }
     return diagnose();
@@ -603,10 +775,11 @@ class Troubleshooter {
 
     await setBcd('recoveryenabled', 'No');
     await setBcd('bootstatuspolicy', 'IgnoreAllFailures');
+    await setBcd('debug', 'No');
     // 毒値は存在する場合だけ落とす（無い場合のエラーは正常系として無視）。
     for (final name in bcdToxicValues) {
-      await runner
-          .run('bcdedit', ['/store', _bcdFile, '/deletevalue', '{default}', name]);
+      await runner.run(
+          'bcdedit', ['/store', _bcdFile, '/deletevalue', '{default}', name]);
     }
     // 書き込み後の読み戻し検証: 再度列挙して detected のままなら失敗扱い
     // （UI の表示どおり「各値は書き込み後に読み戻して検証」する）。
