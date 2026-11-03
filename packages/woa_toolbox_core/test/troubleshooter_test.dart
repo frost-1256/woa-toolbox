@@ -241,20 +241,23 @@ void main() {
   Future<void> writeSamFile() =>
       File(join(winDir, r'Windows\System32\config\SAM')).writeAsBytes([4, 5]);
 
-  _RegRunner samRunner({required bool haruPwdSet}) => _RegRunner(
+  /// [prefix] が 'SAM\\' のときは、全体が SAM キーの下に入れ子になった
+  /// ハイブ（この端末実機の SAM）と同じ構造にする。
+  _RegRunner samRunner({required bool haruPwdSet, String prefix = ''}) =>
+      _RegRunner(
         values: {
-          '$samMount\\Domains\\Account\\Users\\000003E8': {
+          '$samMount\\${prefix}Domains\\Account\\Users\\000003E8': {
             'F': ['REG_BINARY', hexOf(samF(pwdSet: haruPwdSet))],
             'V': ['REG_BINARY', hexOf(samV('haru'))],
           },
           // ビルトイン Administrator (RID 500) は PwdLastSet=0 でも対象外。
-          '$samMount\\Domains\\Account\\Users\\000001F4': {
+          '$samMount\\${prefix}Domains\\Account\\Users\\000001F4': {
             'F': ['REG_BINARY', hexOf(samF(pwdSet: false))],
             'V': ['REG_BINARY', hexOf(samV('Administrator'))],
           },
         },
         subkeyMap: {
-          '$samMount\\Domains\\Account\\Users': ['000001F4', '000003E8'],
+          '$samMount\\${prefix}Domains\\Account\\Users': ['000001F4', '000003E8'],
         },
       );
 
@@ -537,6 +540,29 @@ void main() {
         .where((e) => e.path.contains('SAM.bak-'))
         .length;
     expect(samBackups, 1);
+  });
+
+  test('SAM（入れ子構造）: PwdLastSet=0 の通常ユーザーを検出する', () async {
+    await writeSamFile();
+    final rep =
+        await shooter(samRunner(haruPwdSet: false, prefix: 'SAM\\')).diagnose();
+    final f = byId(rep, IssueId.pwdLastSet);
+    expect(f.status, FindingStatus.detected);
+    expect(f.detail, contains('haru'));
+    expect(f.detail, isNot(contains('Administrator')));
+  });
+
+  test('SAM（入れ子構造）: 修復で PwdLastSet が書かれる', () async {
+    await writeSamFile();
+    final runner = samRunner(haruPwdSet: false, prefix: 'SAM\\');
+    final rep = await shooter(runner).applyFixes(
+      {IssueId.pwdLastSet},
+      onProgress: (_) {},
+    );
+    expect(byId(rep, IssueId.pwdLastSet).status, FindingStatus.ok);
+    final fHex = runner
+        .values['$samMount\\SAM\\Domains\\Account\\Users\\000003E8']!['F']![1];
+    expect(fHex.substring(0x18 * 2, 0x20 * 2), isNot('0000000000000000'));
   });
 
   test('SAM: 全ユーザー設定済みなら ok', () async {

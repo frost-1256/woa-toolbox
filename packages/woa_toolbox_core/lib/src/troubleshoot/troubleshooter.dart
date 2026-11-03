@@ -169,27 +169,38 @@ class Troubleshooter {
     );
   }
 
+  /// SAM のユーザー一覧キーの基底パス。この端末実機の SAM のように
+  /// 全体が 'SAM' キーの下に入れ子になっているハイブにも対応する。
+  Future<String> _samUsersBase(OfflineHive sam) async {
+    const flat = r'Domains\Account\Users';
+    if ((await sam.subkeys(flat)).isNotEmpty) return flat;
+    const nested = r'SAM\Domains\Account\Users';
+    if ((await sam.subkeys(nested)).isNotEmpty) return nested;
+    return flat;
+  }
+
   /// PwdLastSet がゼロの通常ユーザー名一覧。SAM が読めない場合は null。
   Future<List<String>?> _pwdLastSetZeroUsers(OfflineHive sam) async {
-    final rids = await sam.subkeys(r'Domains\Account\Users');
+    final base = await _samUsersBase(sam);
+    final rids = await sam.subkeys(base);
     final affected = <String>[];
     var parsed = 0;
     for (final rid in rids) {
       final ridValue = int.tryParse(rid, radix: 16);
       if (ridValue == null || ridValue < 0x3E8) continue;
-      final f = await sam.queryBinary('Domains\\Account\\Users\\$rid', 'F');
+      final f = await sam.queryBinary('$base\\$rid', 'F');
       if (f == null || f.length < 0x20) continue;
       parsed++;
       final isZero = f.sublist(0x18, 0x20).every((b) => b == 0);
-      if (isZero) affected.add(await _samUserName(sam, rid) ?? 'RID $rid');
+      if (isZero) affected.add(await _samUserName(sam, base, rid) ?? 'RID $rid');
     }
     return parsed == 0 ? null : affected;
   }
 
   /// SAM の V 値からユーザー名を読む（+0x0C: 名前オフセット（+0xCC 起点）、
   /// +0x10: 名前長（バイト）、本体は UTF-16LE）。読めない場合は null。
-  Future<String?> _samUserName(OfflineHive sam, String rid) async {
-    final v = await sam.queryBinary('Domains\\Account\\Users\\$rid', 'V');
+  Future<String?> _samUserName(OfflineHive sam, String base, String rid) async {
+    final v = await sam.queryBinary('$base\\$rid', 'V');
     if (v == null || v.length < 0x14) return null;
     int u32(int at) =>
         v[at] | (v[at + 1] << 8) | (v[at + 2] << 16) | (v[at + 3] << 24);
@@ -205,7 +216,8 @@ class Troubleshooter {
   }
 
   Future<void> _fixPwdLastSet(OfflineHive sam) async {
-    final rids = await sam.subkeys(r'Domains\Account\Users');
+    final base = await _samUsersBase(sam);
+    final rids = await sam.subkeys(base);
     // FILETIME: 1601-01-01 起点の 100 ナノ秒単位。
     final filetime =
         (DateTime.now().toUtc().millisecondsSinceEpoch + 11644473600000) *
@@ -213,7 +225,7 @@ class Troubleshooter {
     for (final rid in rids) {
       final ridValue = int.tryParse(rid, radix: 16);
       if (ridValue == null || ridValue < 0x3E8) continue;
-      final key = 'Domains\\Account\\Users\\$rid';
+      final key = '$base\\$rid';
       final f = await sam.queryBinary(key, 'F');
       if (f == null || f.length < 0x20) continue;
       if (!f.sublist(0x18, 0x20).every((b) => b == 0)) continue;
