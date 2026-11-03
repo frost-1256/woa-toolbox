@@ -200,6 +200,20 @@ class DashboardPage extends StatelessWidget {
               Switch(value: state.autoDetect, onChanged: state.setAutoDetect),
             ],
           ),
+          Row(
+            children: [
+              const Text('Recovery で Gadget を自動で有効化'),
+              Switch(value: state.autoGadget, onChanged: state.setAutoGadget),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  '選択中の端末が Recovery になったら Mass Storage を自動で有効にします',
+                  style: Theme.of(context).textTheme.bodySmall,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
           if (state.lastBackupText != null) ...[
             const SizedBox(height: 8),
             Text(

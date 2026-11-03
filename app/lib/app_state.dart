@@ -62,6 +62,18 @@ class AppState extends ChangeNotifier {
   Timer? _autoDetectTimer;
   String _deviceSignature = '';
 
+  /// 一台専用設計: このセッションで対象に固定した端末のシリアル。
+  /// 固定した端末が一時的に消えている間（再起動中等）は、別の端末へ
+  /// 勝手に対象を移さない。別端末へ移るのは一覧タップ（明示操作）だけ。
+  String? _boundSerial;
+
+  // ---- Recovery での Gadget 自動有効化 ----
+
+  /// ON の間、選択中端末が Recovery で Mass Storage がオフなら
+  /// 自動で有効化する（設定に保存される）。
+  bool autoGadget = false;
+  bool _autoGadgetRunning = false;
+
   String _signatureOf(List<ToolboxDevice> list) =>
       list.map((d) => '${d.serial}:${d.mode.name}').join('|');
 
@@ -100,9 +112,36 @@ class AppState extends ChangeNotifier {
         changed = true;
         if (match.mode == DeviceMode.recovery) {
           refreshMassStorageState();
+          _maybeAutoEnableGadget();
         }
       } else {
         selected = match;
+      }
+    }
+    // 一台専用設計: 未固定なら最初に見つけた端末を対象に固定する。
+    // 固定済みの端末が一時的に消えている間は、_boundSerial と一致する
+    // 端末が戻るまで他の端末を掴まない（再起動の合間に対象が別端末へ
+    // 移ってしまう事故を防ぐ）。
+    if (selected == null && found.isNotEmpty) {
+      ToolboxDevice? candidate;
+      if (_boundSerial == null) {
+        candidate = found.first;
+      } else {
+        for (final d in found) {
+          if (d.serial == _boundSerial) {
+            candidate = d;
+            break;
+          }
+        }
+      }
+      if (candidate != null) {
+        selected = candidate;
+        _boundSerial = candidate.serial;
+        changed = true;
+        if (candidate.mode == DeviceMode.recovery) {
+          refreshMassStorageState();
+          _maybeAutoEnableGadget();
+        }
       }
     }
     return changed;
@@ -120,8 +159,10 @@ class AppState extends ChangeNotifier {
   void _startAutoDetect() {
     _autoDetectTimer?.cancel();
     if (!autoDetect) return;
-    _autoDetectTimer =
-        Timer.periodic(const Duration(seconds: 3), (_) => _autoRefresh());
+    _autoDetectTimer = Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => _autoRefresh(),
+    );
   }
 
   Future<void> _autoRefresh() async {
@@ -129,10 +170,15 @@ class AppState extends ChangeNotifier {
     try {
       final found = await DeviceProbe(_runner).probe();
       if (_applyDevices(found)) {
-        logger.info('端末構成が変わりました: '
-            '${found.isEmpty ? 'なし' : found.map((d) => '${d.serial} (${d.mode.name})').join(', ')}');
+        logger.info(
+          '端末構成が変わりました: '
+          '${found.isEmpty ? 'なし' : found.map((d) => '${d.serial} (${d.mode.name})').join(', ')}',
+        );
         notifyListeners();
       }
+      // モード変化が無くても、状態読みが unknown だった回を取りこぼさない
+      // ようポーリング毎に自動有効化の要否を再判定する（内部でガード済み）。
+      await _maybeAutoEnableGadget();
     } catch (_) {
       // 自動検出の失敗は静かに無視する（手動検出ではエラーとして表示される）。
     }
@@ -146,6 +192,41 @@ class AppState extends ChangeNotifier {
     await _saveSettings();
   }
 
+  Future<void> setAutoGadget(bool enabled) async {
+    autoGadget = enabled;
+    _settings['autoGadget'] = enabled;
+    notifyListeners();
+    await _saveSettings();
+    // ON にした時点で既に Recovery の端末が選ばれていれば、その場で効かせる。
+    if (enabled) await _maybeAutoEnableGadget();
+  }
+
+  /// 自動有効化の判定と実行。スイッチ OFF・実行中・対象外では何もしない。
+  /// 状態が unknown のときは手を出さず、次のポーリングで再判定する。
+  /// 有効化そのものの失敗は [enableMassStorage] がエラーとして表示する。
+  Future<void> _maybeAutoEnableGadget() async {
+    if (!autoGadget || busy || _autoGadgetRunning) return;
+    final device = selected;
+    if (device == null || device.mode != DeviceMode.recovery) return;
+    _autoGadgetRunning = true;
+    try {
+      massStorage = await GadgetService(_runner)
+          .massStorageState(device.serial);
+      notifyListeners();
+      if (massStorage == MassStorageState.off) {
+        logger.info(
+          'Gadget 自動有効化: ${device.serial} は Recovery で '
+          'Mass Storage がオフのため自動で有効化します',
+        );
+        await enableMassStorage();
+      }
+    } catch (_) {
+      // 状態読みの失敗は静かに無視する（次のポーリングで再判定する）。
+    } finally {
+      _autoGadgetRunning = false;
+    }
+  }
+
   @override
   void dispose() {
     _autoDetectTimer?.cancel();
@@ -154,6 +235,7 @@ class AppState extends ChangeNotifier {
 
   void select(ToolboxDevice device) {
     selected = device;
+    _boundSerial = device.serial;
     primaryTable = null;
     backupTable = null;
     totalLbas = null;
@@ -164,6 +246,7 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     if (device.mode == DeviceMode.recovery) {
       refreshMassStorageState();
+      _maybeAutoEnableGadget();
     }
   }
 
@@ -173,8 +256,8 @@ class AppState extends ChangeNotifier {
     final device = selected;
     if (device == null || !canUseMassStorage) return;
     try {
-      massStorage =
-          await GadgetService(_runner).massStorageState(device.serial);
+      massStorage = await GadgetService(_runner)
+          .massStorageState(device.serial);
       notifyListeners();
     } catch (_) {
       // 状態が読めない場合は unknown のままにする（致命的でない）。
@@ -192,8 +275,9 @@ class AppState extends ChangeNotifier {
       );
       massStorage = MassStorageState.on;
       logger.info(
-          'Mass Storage を有効化しました。PC 側にディスクが見えるはずです。'
-          '戻すときは端末を再起動して Recovery に入り直してください。');
+        'Mass Storage を有効化しました。PC 側にディスクが見えるはずです。'
+        '戻すときは端末を再起動して Recovery に入り直してください。',
+      );
     });
   }
 
@@ -205,7 +289,8 @@ class AppState extends ChangeNotifier {
       final adb = AdbClient(_runner);
       final info = await adb.blockInfo(device.serial);
       logger.info(
-          'セクタサイズ ${info.logicalSectorSize}B / 総 LBA ${info.totalLbas}');
+        'セクタサイズ ${info.logicalSectorSize}B / 総 LBA ${info.totalLbas}',
+      );
       final reader = AdbLbaReader(adb, device.serial, info);
       final both = await GptReader.readBoth(reader);
       primaryTable = both.primary;
@@ -214,8 +299,9 @@ class AppState extends ChangeNotifier {
       gptConsistent = both.consistent;
       layout = classifyLayout(both.primary);
       logger.info(
-          'GPT 読み取り完了: ${both.primary.partitions.length} パーティション、'
-          'プライマリ/バックアップ整合 = ${both.consistent}');
+        'GPT 読み取り完了: ${both.primary.partitions.length} パーティション、'
+        'プライマリ/バックアップ整合 = ${both.consistent}',
+      );
       if (!both.consistent) {
         logger.warn('プライマリとバックアップの GPT が一致しません');
       }
@@ -231,7 +317,8 @@ class AppState extends ChangeNotifier {
   Future<Directory> _appDataDir() async {
     final String base;
     if (Platform.isWindows) {
-      base = Platform.environment['APPDATA'] ??
+      base =
+          Platform.environment['APPDATA'] ??
           (await Directory.systemTemp.createTemp()).path;
     } else {
       final home = Platform.environment['HOME'] ?? '/tmp';
@@ -244,13 +331,15 @@ class AppState extends ChangeNotifier {
 
   Future<Directory> _uefiImagesDir() async {
     final dir = Directory(
-        '${(await _appDataDir()).path}${Platform.pathSeparator}uefi-images');
+      '${(await _appDataDir()).path}${Platform.pathSeparator}uefi-images',
+    );
     await dir.create(recursive: true);
     return dir;
   }
 
-  Future<File> _settingsFile() async =>
-      File('${(await _appDataDir()).path}${Platform.pathSeparator}settings.json');
+  Future<File> _settingsFile() async => File(
+    '${(await _appDataDir()).path}${Platform.pathSeparator}settings.json',
+  );
 
   Map<String, Object?> _settings = {};
   ThemeMode themeMode = ThemeMode.system;
@@ -268,6 +357,7 @@ class AppState extends ChangeNotifier {
             jsonDecode(await settings.readAsString()) as Map<String, Object?>;
         githubToken = (_settings['githubToken'] as String?) ?? '';
         autoDetect = (_settings['autoDetect'] as bool?) ?? true;
+        autoGadget = (_settings['autoGadget'] as bool?) ?? false;
         themeMode = switch (_settings['themeMode'] as String?) {
           'dark' => ThemeMode.dark,
           'light' => ThemeMode.light,
@@ -301,7 +391,8 @@ class AppState extends ChangeNotifier {
   bool _libraryMetaLoaded = false;
 
   Future<File> _libraryMetaFile() async => File(
-      '${(await _uefiImagesDir()).path}${Platform.pathSeparator}library.json');
+    '${(await _uefiImagesDir()).path}${Platform.pathSeparator}library.json',
+  );
 
   Future<void> _loadLibraryMeta() async {
     try {
@@ -335,16 +426,17 @@ class AppState extends ChangeNotifier {
         final name = entity.uri.pathSegments.last;
         final bytes = await entity.readAsBytes();
         final meta = _libraryMeta[name] ?? const {};
-        entries.add(UefiImageEntry(
-          name: name,
-          path: entity.path,
-          sizeBytes: stat.size,
-          modified: stat.modified,
-          fingerprintShort:
-              BootImage.fingerprintHex(bytes).substring(0, 12),
-          sourceLabel: meta['sourceLabel'] as String?,
-          memo: (meta['memo'] as String?) ?? '',
-        ));
+        entries.add(
+          UefiImageEntry(
+            name: name,
+            path: entity.path,
+            sizeBytes: stat.size,
+            modified: stat.modified,
+            fingerprintShort: BootImage.fingerprintHex(bytes).substring(0, 12),
+            sourceLabel: meta['sourceLabel'] as String?,
+            memo: (meta['memo'] as String?) ?? '',
+          ),
+        );
       }
     }
     entries.sort((a, b) => b.modified.compareTo(a.modified));
@@ -397,7 +489,8 @@ class AppState extends ChangeNotifier {
       if (await target.exists()) {
         final stem = name.replaceAll(RegExp(r'\.img$'), '');
         target = File(
-            '${dir.path}${Platform.pathSeparator}$stem-${DateTime.now().millisecondsSinceEpoch}.img');
+          '${dir.path}${Platform.pathSeparator}$stem-${DateTime.now().millisecondsSinceEpoch}.img',
+        );
       }
       await File(sourcePath).copy(target.path);
       logger.info('UEFI イメージを取り込みました: ${target.uri.pathSegments.last}');
@@ -430,7 +523,8 @@ class AppState extends ChangeNotifier {
           'Actions Run #${result.run.runNumber} (${result.run.headSha})';
       await _saveLibraryMeta();
       logger.info(
-          'Run #${result.run.runNumber} (${result.run.headSha}) の UEFI を保存しました: $name');
+        'Run #${result.run.runNumber} (${result.run.headSha}) の UEFI を保存しました: $name',
+      );
       await _refreshUefiImages();
       selectedUefiImagePath = target.path;
     });
@@ -502,8 +596,10 @@ class AppState extends ChangeNotifier {
     final imagePath = selectedUefiImagePath;
     if (device == null || imagePath == null || !canBootFromRecovery) return;
     await _guard(() async {
-      logger.info('${device.serial} を Recovery から UEFI ブートします: '
-          '${imagePath.split(RegExp(r'[\\/]')).last}');
+      logger.info(
+        '${device.serial} を Recovery から UEFI ブートします: '
+        '${imagePath.split(RegExp(r'[\\/]')).last}',
+      );
       await RecoveryBootChain(_runner).bootFromRecovery(
         serial: device.serial,
         imagePath: imagePath,
@@ -520,7 +616,8 @@ class AppState extends ChangeNotifier {
     if (device == null || imagePath == null || !canBootUefi) return;
     await _guard(() async {
       logger.info(
-          '${device.serial} で UEFI を一時ブートします: ${imagePath.split(RegExp(r'[\\/]')).last}');
+        '${device.serial} で UEFI を一時ブートします: ${imagePath.split(RegExp(r'[\\/]')).last}',
+      );
       await FastbootClient(_runner).boot(
         device.serial,
         imagePath,
@@ -541,7 +638,8 @@ class AppState extends ChangeNotifier {
   Future<void> refreshLastBackup() async {
     try {
       final root = Directory(
-          '${(await _appDataDir()).path}${Platform.pathSeparator}backups');
+        '${(await _appDataDir()).path}${Platform.pathSeparator}backups',
+      );
       if (!await root.exists()) {
         lastBackupText = null;
         return;
@@ -549,8 +647,7 @@ class AppState extends ChangeNotifier {
       BackupManifest? newest;
       await for (final e in root.list()) {
         if (e is Directory) {
-          final f =
-              File('${e.path}${Platform.pathSeparator}manifest.json');
+          final f = File('${e.path}${Platform.pathSeparator}manifest.json');
           if (await f.exists()) {
             try {
               final m = BackupManifest.decode(await f.readAsString());
@@ -566,7 +663,8 @@ class AppState extends ChangeNotifier {
       if (newest != null) {
         final t = newest.createdAt.toLocal();
         String two(int v) => v.toString().padLeft(2, '0');
-        lastBackupText = '${t.year}-${two(t.month)}-${two(t.day)} '
+        lastBackupText =
+            '${t.year}-${two(t.month)}-${two(t.day)} '
             '${two(t.hour)}:${two(t.minute)}（${newest.files.length} ファイル）';
       } else {
         lastBackupText = null;
@@ -586,7 +684,8 @@ class AppState extends ChangeNotifier {
 
   Future<Directory> _backupsRoot() async {
     final dir = Directory(
-        '${(await _appDataDir()).path}${Platform.pathSeparator}backups');
+      '${(await _appDataDir()).path}${Platform.pathSeparator}backups',
+    );
     await dir.create(recursive: true);
     return dir;
   }
@@ -614,11 +713,11 @@ class AppState extends ChangeNotifier {
   }
 
   OperationPlan buildBackupGptPlan() => const OperationPlanner().planBackupGpt(
-        serial: selected!.serial,
-        primary: primaryTable!,
-        backup: backupTable!,
-        totalLbas: totalLbas!,
-      );
+    serial: selected!.serial,
+    primary: primaryTable!,
+    backup: backupTable!,
+    totalLbas: totalLbas!,
+  );
 
   OperationPlan buildBackupPartitionsPlan(List<String> names) =>
       const OperationPlanner().planBackupPartitions(
@@ -635,7 +734,8 @@ class AppState extends ChangeNotifier {
       final reader = await _readerFor(device, adb);
       final kind = plan.kind == PlanKind.backupGpt ? 'gpt' : 'partitions';
       final outDir = Directory(
-          '${(await _backupsRoot()).path}${Platform.pathSeparator}${_stamp()}-$kind');
+        '${(await _backupsRoot()).path}${Platform.pathSeparator}${_stamp()}-$kind',
+      );
       logger.info('バックアップを実行します: ${plan.title}');
       final manifest = await const BackupExecutor().execute(
         plan,
@@ -646,8 +746,7 @@ class AppState extends ChangeNotifier {
         currentFingerprint: primaryTable!.fingerprint,
         onProgress: (l) => logger.info(l),
       );
-      logger.info(
-          'バックアップ完了: ${outDir.path}（${manifest.files.length} ファイル）');
+      logger.info('バックアップ完了: ${outDir.path}（${manifest.files.length} ファイル）');
       await refreshLastBackup();
     });
   }
@@ -657,9 +756,11 @@ class AppState extends ChangeNotifier {
       final text = await File(manifestPath).readAsString();
       loadedManifest = BackupManifest.decode(text);
       loadedBackupDirPath = File(manifestPath).parent.path;
-      logger.info('バックアップを読み込みました: '
-          'シリアル ${loadedManifest!.deviceSerial} / '
-          '${loadedManifest!.files.length} ファイル');
+      logger.info(
+        'バックアップを読み込みました: '
+        'シリアル ${loadedManifest!.deviceSerial} / '
+        '${loadedManifest!.files.length} ファイル',
+      );
     });
   }
 
@@ -674,10 +775,12 @@ class AppState extends ChangeNotifier {
     if (device == null || primaryTable == null || totalLbas == null) return;
     await _guard(() async {
       final outDir = Directory(
-          '${(await _backupsRoot()).path}${Platform.pathSeparator}${_stamp()}-legacy-import');
+        '${(await _backupsRoot()).path}${Platform.pathSeparator}${_stamp()}-legacy-import',
+      );
       final manifest = await LegacyImport.importSet(
-        gptDump:
-            gptDumpPath == null ? null : await File(gptDumpPath).readAsBytes(),
+        gptDump: gptDumpPath == null
+            ? null
+            : await File(gptDumpPath).readAsBytes(),
         partitionFiles: {
           for (final e in partitionPaths.entries) e.key: File(e.value),
         },
@@ -698,12 +801,14 @@ class AppState extends ChangeNotifier {
     final dir = loadedBackupDirPath!;
     final sector = primaryTable!.sectorSize;
     final sep = Platform.pathSeparator;
-    final primaryBytes =
-        File('$dir${sep}gpt_primary.bin').readAsBytesSync();
+    final primaryBytes = File('$dir${sep}gpt_primary.bin').readAsBytesSync();
     final backupBytes = File('$dir${sep}gpt_backup.bin').readAsBytesSync();
     final rp = GptParser.parsePrimary(primaryBytes, sectorSize: sector);
-    final rb = GptParser.parseBackup(backupBytes,
-        sectorSize: sector, totalLbas: totalLbas!);
+    final rb = GptParser.parseBackup(
+      backupBytes,
+      sectorSize: sector,
+      totalLbas: totalLbas!,
+    );
     return const OperationPlanner().planRestoreGpt(
       serial: selected!.serial,
       currentPrimary: primaryTable!,
@@ -733,11 +838,12 @@ class AppState extends ChangeNotifier {
     final reader = await _readerFor(device, adb);
     final dir = plan.data['restorePath'] as String;
     final sep = Platform.pathSeparator;
-    final primaryRegion =
-        await File('$dir${sep}gpt_primary.bin').readAsBytes();
+    final primaryRegion = await File('$dir${sep}gpt_primary.bin').readAsBytes();
     final backupRegion = await File('$dir${sep}gpt_backup.bin').readAsBytes();
-    final rp = GptParser.parsePrimary(primaryRegion,
-        sectorSize: primaryTable!.sectorSize);
+    final rp = GptParser.parsePrimary(
+      primaryRegion,
+      sectorSize: primaryTable!.sectorSize,
+    );
     log('GPT 復元を実行します（書き込み前に現在の GPT を自動保存します）');
     await RestoreExecutor(adb).executeRestoreGpt(
       plan,
@@ -747,7 +853,8 @@ class AppState extends ChangeNotifier {
       backupRegion: backupRegion,
       restorePrimary: rp,
       workDir: Directory(
-          '${(await _backupsRoot()).path}${Platform.pathSeparator}work'),
+        '${(await _backupsRoot()).path}${Platform.pathSeparator}work',
+      ),
       autoBackup: () async {
         final pre = const OperationPlanner().planBackupGpt(
           serial: device.serial,
@@ -759,7 +866,8 @@ class AppState extends ChangeNotifier {
           pre,
           reader: reader,
           outDir: Directory(
-              '${(await _backupsRoot()).path}${Platform.pathSeparator}${_stamp()}-pre-restore'),
+            '${(await _backupsRoot()).path}${Platform.pathSeparator}${_stamp()}-pre-restore',
+          ),
           serial: device.serial,
           productDevice: await _productDevice(device, adb),
           currentFingerprint: primaryTable!.fingerprint,
@@ -827,14 +935,17 @@ class AppState extends ChangeNotifier {
       );
 
   Future<void> executeRestorePartitionPlan(
-      OperationPlan plan, BackupFileEntry entry) async {
+    OperationPlan plan,
+    BackupFileEntry entry,
+  ) async {
     final device = selected;
     if (device == null) return;
     await _guard(() async {
       final adb = AdbClient(_runner);
       final reader = await _readerFor(device, adb);
       final file = File(
-          '${loadedBackupDirPath!}${Platform.pathSeparator}${entry.fileName}');
+        '${loadedBackupDirPath!}${Platform.pathSeparator}${entry.fileName}',
+      );
       logger.info('${entry.partitionName} の書き戻しを実行します');
       await RestoreExecutor(adb).executeRestorePartition(
         plan,
