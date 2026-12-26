@@ -7,18 +7,18 @@ use crate::state::{App, Driver, Task};
 use crate::theme::{bold, button, check_row, code, facts, notice, palette, primary, section, signal, title, weak};
 
 pub fn show(app: &mut App, ui: &mut Ui) {
-    title(ui, "GPU ドライバー", "Akatsuki Epinephrine の状態を確認し、描画の方法を切り替えます。");
+    title(ui, "GPU ドライバー", "Akatsuki Epinephrine ・ WDDM / WARP 設定");
     target_picker(app, ui);
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
-        if task_button(app, ui, Task::Driver, "状態を読む", app.driver.is_none()) {
+        if task_button(app, ui, Task::Driver, "状態を取得", app.driver.is_none()) {
             app.read_driver();
         }
     });
     task_error(app, ui, Task::Driver);
     let Some(driver) = app.driver.take() else {
         ui.add_space(10.0);
-        weak(ui, "状態を読むと、緊急フォールバックやモードの切り替えができます。");
+
         return;
     };
     let change = page(app, ui, &driver);
@@ -42,7 +42,7 @@ fn page(app: &mut App, ui: &mut Ui, driver: &Driver) -> Option<Change> {
     for item in &state.firmware {
         check_row(ui, item.status, &item.title, &item.detail);
     }
-    section(ui, "UMD の DLL を読む権限");
+    section(ui, "UMD DLL の読み取り権限");
     for item in &state.dll_access {
         check_row(ui, item.status, &item.title, &item.detail);
     }
@@ -54,7 +54,7 @@ fn page(app: &mut App, ui: &mut Ui, driver: &Driver) -> Option<Change> {
 
     section(ui, "動作中の診断値（EpiDiag）");
     if state.diagnostics.is_empty() {
-        weak(ui, "起動中の端末でだけ読めます。");
+        weak(ui, "オンライン診断のみ");
     }
     for item in &state.diagnostics {
         check_row(ui, item.status, &item.title, &item.detail);
@@ -86,10 +86,7 @@ fn fallback(ui: &mut Ui, driver: &Driver, change: &mut Option<Change>) {
             weak(ui, "GPU 描画に戻すには、下の「GPU で描画するアプリ」を設定してください。");
         } else {
             ui.label(bold("画面が乱れる、または映らないとき"));
-            weak(
-                ui,
-                "すべてのアプリを WARP（CPU 描画）に切り替えます。今のアプリの一覧は設定ファイルに残るので、あとで戻せます。",
-            );
+            weak(ui, "全アプリを CPU 描画に切り替えます。アプリ一覧は保持されます。");
             ui.add_space(4.0);
             if signal(ui, true, "WARP 緊急フォールバック", p.warn).clicked() {
                 *change = Some(Change::WarpFallback);
@@ -110,10 +107,10 @@ fn mode(ui: &mut Ui, driver: &Driver, change: &mut Option<Change>) {
     ui.horizontal_wrapped(|ui| {
         let full = state.configured_mode == Some(WddmMode::FullPersistent);
         let safe = state.configured_mode == Some(WddmMode::DisplayOnly);
-        if button(ui, !full || state.strikes > 0, "フル WDDM（3）にする").clicked() {
+        if button(ui, !full || state.strikes > 0, "フル WDDM（3）").clicked() {
             *change = Some(Change::FullWddm(true));
         }
-        if button(ui, !safe, "表示専用（0）にする").clicked() {
+        if button(ui, !safe, "表示専用（0）").clicked() {
             *change = Some(Change::FullWddm(false));
         }
     });
@@ -157,7 +154,7 @@ fn log(app: &mut App, ui: &mut Ui, driver: &Driver) {
                 app.show_vk_log = vk;
             }
         }
-        if task_button(app, ui, Task::Driver, "読み直す", false) {
+        if task_button(app, ui, Task::Driver, "再読み込み", false) {
             app.read_driver();
         }
     });

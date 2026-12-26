@@ -361,3 +361,25 @@ fn the_real_apply_script_refuses_this_pc() {
     assert!(applied.error.contains("not running on a Nothing Phone (1)"), "{}", applied.error);
     assert!(applied.done.is_empty());
 }
+
+#[test]
+fn drive_letters_only_change_on_the_expected_usb_gadget() {
+    let mock = r#"
+$disk = [pscustomobject]@{Number=9;BusType=$P.bus;FriendlyName='Linux File-Stor Gadget';PartitionStyle='GPT';IsBoot=$P.boot;IsSystem=$false;Guid=$P.expected.disk}
+$win = [pscustomobject]@{Guid=$P.expected.win;GptType='{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}';DriveLetter=[char]0;FileSystem='NTFS'}
+$esp = [pscustomobject]@{Guid=$P.expected.esp;GptType='{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}';DriveLetter=[char]0;FileSystem='FAT32'}
+function Get-Disk { $disk }
+function Get-Partition($DiskNumber) { $win; $esp }
+function Get-Volume { process { $_ } }
+function Add-PartitionAccessPath($InputObject,$AccessPath) { $InputObject.DriveLetter=$AccessPath[0] }
+function Remove-PartitionAccessPath($InputObject,$AccessPath) { throw 'Unexpected removal' }
+"#;
+    let source = format!("{COMMON}\n{mock}\n{}", include_str!("../assets/ps/volumes.ps1"))
+        .replace("$free = @('RY", "$used = @(); $free = @('RY");
+    let shell = PowerShell::new(Arc::new(RealRunner::new(Arc::new(AuditLog::new()))));
+    for (bus, boot, allowed) in [("USB", false, true), ("NVMe", false, false), ("USB", true, false)] {
+        let params = json!({"bus":bus,"boot":boot,"expected":{"disk":"11111111-1111-1111-1111-111111111111","win":"22222222-2222-2222-2222-222222222222","esp":"33333333-3333-3333-3333-333333333333","letters":[null,null]},"desired":["R","Y"]});
+        let result = shell.run_source::<bool>(&WinTarget::Local, Script::Volumes, &source, params);
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+    }
+}

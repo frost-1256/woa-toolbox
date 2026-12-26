@@ -7,7 +7,7 @@ use crate::state::{App, Field, Task};
 use crate::theme::{bold, button, palette, primary, section, status_badge, title, weak};
 
 pub fn show(app: &mut App, ui: &mut Ui) {
-    title(ui, "ドクター", "端末の Windows を 29 項目で診断し、既知の問題を直します。診断だけでは何も変更しません。");
+    title(ui, "ドクター", "Windows の診断・修復");
     target_picker(app, ui);
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
@@ -113,23 +113,22 @@ fn repair_bar(app: &mut App, ui: &mut Ui) {
     ui.add_space(14.0);
     let repairable = doctor.report.checks.iter().any(|c| c.repair.is_some());
     if !repairable {
-        ui.label(bold("自動で直す項目はありません。"));
+        ui.label(bold("自動修復の対象なし"));
         return;
     }
     let mut proposal = None;
     ui.horizontal_wrapped(|ui| {
         let count = app.selected.len();
         let text = if count == 0 {
-            "直す項目を選んでください".to_owned()
+            "修復項目を選択".to_owned()
         } else {
-            format!("選んだ {count} 項目の修復計画を見る")
+            format!("修復計画を確認（{count} 項目）")
         };
         if primary(ui, count > 0, &text).clicked() {
             let selected: Vec<String> = app.selected.iter().cloned().collect();
             proposal =
                 Some(plan::repair(&doctor.target, &doctor.facts, &doctor.report, &selected, app.config.as_ref()));
         }
-        weak(ui, "変更の前に、内容を一覧で確認できます。");
     });
     if let Some(proposal) = proposal {
         app.propose(proposal);
@@ -138,17 +137,14 @@ fn repair_bar(app: &mut App, ui: &mut Ui) {
 
 fn configuration(app: &mut App, ui: &mut Ui) {
     section(ui, "Wi-Fi とレジストリの構成バックアップ");
-    weak(
-        ui,
-        "PILC、WPSS、SSDD、QcTrEE のキーは、Windows を再インストールすると失われます。Wi-Fi が動いているうちに保存しておいてください。",
-    );
+    weak(ui, "再インストール前に PILC、WPSS、SSDD、QcTrEE を保存してください。");
     let mut proposal = None;
     let mut pick = false;
     ui.horizontal_wrapped(|ui| {
         if button(ui, true, "構成を保存").clicked() {
             proposal = Some(app.target().map(|t| plan::config_backup(&t)));
         }
-        pick = button(ui, !app.is_running(Task::Pick), "保存済みの構成を選ぶ").clicked();
+        pick = button(ui, !app.is_running(Task::Pick), "構成を選択").clicked();
         let ready = app.config.is_some() && app.doctor.is_some();
         let restore =
             button(ui, ready, "構成をすべて書き戻す").on_disabled_hover_text("構成を選び、診断してから使えます");

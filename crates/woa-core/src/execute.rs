@@ -50,6 +50,8 @@ pub struct Executor {
     log: Arc<AuditLog>,
     /// Backups and the image library live here.
     data_dir: PathBuf,
+    backups: PathBuf,
+    images: PathBuf,
     poll: Duration,
 }
 
@@ -68,9 +70,22 @@ pub fn library_dir(data_dir: &Path) -> PathBuf {
 
 impl Executor {
     pub fn new(runner: Arc<dyn CommandRunner>, log: Arc<AuditLog>, data_dir: impl Into<PathBuf>) -> Self {
-        Self { runner, log, data_dir: data_dir.into(), poll: Duration::from_secs(1) }
+        let data_dir = data_dir.into();
+        Self {
+            runner,
+            log,
+            backups: backup_dir(&data_dir),
+            images: library_dir(&data_dir),
+            data_dir,
+            poll: Duration::from_secs(1),
+        }
     }
 
+    pub fn with_folders(mut self, backups: PathBuf, images: PathBuf) -> Self {
+        self.backups = backups;
+        self.images = images;
+        self
+    }
     /// Shorter waits, for the tests and the simulated phone.
     pub fn with_poll_interval(mut self, poll: Duration) -> Self {
         self.poll = poll;
@@ -115,11 +130,21 @@ impl Executor {
     }
 
     fn dispatch(&self, binding: &Binding, action: Action, report: &mut Report<'_>) -> Result<Outcome> {
-        let backups = backup_dir(&self.data_dir);
+        let backups = self.backups.clone();
         match action {
             Action::Reboot { from, target } => {
                 self.phone(binding)?.reboot(from, target)?;
                 Ok(Outcome::line(format!("再起動しました（{}）", target.label())))
+            }
+            Action::Letters { disk, desired } => {
+                let phone = self.phone(binding)?;
+                if !matches!(phone.mass_storage()?,crate::device::MassStorage::On(ref path) if path=="/dev/block/sda")
+                    || !disk.matches(&phone.gpt()?)
+                {
+                    return Err(Error::stale("Recovery USB Gadget の構成が変わりました"));
+                }
+                disk.change(&self.shell(), desired)?;
+                Ok(Outcome::line("ドライブ文字を変更しました"))
             }
             Action::MassStorage => {
                 let phone = self.phone(binding)?;
@@ -128,7 +153,7 @@ impl Executor {
                 Ok(Outcome::line("PC に端末のディスクを接続しました（LUN と UDC を確認済み）"))
             }
             Action::Boot { sha256 } => {
-                let path = Library::new(library_dir(&self.data_dir)).verified_path(&sha256)?;
+                let path = Library::new(self.images.clone()).verified_path(&sha256)?;
                 let phone = self.phone(binding)?;
                 report(Progress::note("イメージを送っています"));
                 let path = path.to_str().ok_or_else(|| Error::invalid("イメージのパスを扱えません"))?;

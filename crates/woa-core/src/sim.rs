@@ -43,6 +43,7 @@ struct State {
     /// `/tmp/woa_chunk.bin` on the phone.
     chunk: Vec<u8>,
     mass_storage: bool,
+    letters: Value,
     /// Facts for the doctor and for the driver page.
     doctor: Value,
     driver: Value,
@@ -60,6 +61,7 @@ impl SimPhone {
             blocks: HashMap::new(),
             chunk: Vec::new(),
             mass_storage: false,
+            letters: json!(["R", null]),
             doctor: doctor::healthy_example(true),
             driver: epinephrine::healthy_example(true),
             calls: Vec::new(),
@@ -308,6 +310,26 @@ impl State {
             "epinephrine.ps1" => Ok(self.driver.clone()),
             "apply.ps1" => Ok(self.apply(&params)),
             "config_backup.ps1" => Ok(config_files(&params)),
+            "volumes.ps1" if self.mass_storage => {
+                let raw: Vec<u8> = (0..3).flat_map(|lba| self.read(lba)).collect();
+                let disk=GptTable::parse_primary(&raw,SECTOR).ok().and_then(|table|{
+                    let win=&table.partition("win")?.unique_guid;
+                    let esp=&table.partition("esp")?.unique_guid;
+                    Some(json!({"disk":table.header.disk_guid,"win":win,"esp":esp,"letters":self.letters,"free":["R","Y"]}))
+                });
+                if params["expected"].is_object() {
+                    if disk.as_ref() == Some(&params["expected"]) {
+                        self.letters = params["desired"].clone();
+                        Ok(json!(true))
+                    } else {
+                        Err("Gadget changed".to_owned())
+                    }
+                } else {
+                    Ok(
+                        json!({"gadget_disks":1,"esp_without_letter":u32::from(self.letters[1].is_null()),"gadget":disk,"volumes":[]}),
+                    )
+                }
+            }
             "volumes.ps1" => Ok(json!({ "gadget_disks": 1, "esp_without_letter": 0, "volumes": [
                 { "letter": "R", "label": "Windows", "file_system": "NTFS", "size": 68_719_476_736_u64, "gadget": true, "windows": true, "esp": false },
                 { "letter": "Y", "label": "ESP", "file_system": "FAT32", "size": 1_073_741_824_u64, "gadget": true, "windows": false, "esp": true },

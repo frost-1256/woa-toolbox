@@ -72,6 +72,8 @@ pub enum Field {
     Image,
     Config,
     BackupFolder,
+    BackupDir,
+    UefiDir,
     LineageZip,
     Wim,
     Drivers,
@@ -145,6 +147,8 @@ pub struct Core {
     pub log: Arc<AuditLog>,
     http: Arc<dyn Http>,
     pub data_dir: PathBuf,
+    pub backups: PathBuf,
+    pub images: PathBuf,
     cancel: Option<CancelToken>,
     wait: Duration,
 }
@@ -163,6 +167,8 @@ impl Core {
             quiet: Arc::new(make().quiet()),
             log,
             http: Arc::new(RealHttp::default()),
+            backups: execute::backup_dir(&data_dir),
+            images: execute::library_dir(&data_dir),
             data_dir,
             wait: Duration::from_secs(1),
         }
@@ -175,6 +181,8 @@ impl Core {
             quiet: sim,
             log,
             http: Arc::new(SimHttp::default()),
+            backups: execute::backup_dir(&data_dir),
+            images: execute::library_dir(&data_dir),
             data_dir,
             cancel: None,
             wait: Duration::from_millis(50),
@@ -185,8 +193,17 @@ impl Core {
         PowerShell::new(self.runner.clone())
     }
 
+    fn folders(&mut self, s: &Settings) {
+        self.images =
+            if s.uefi_dir.trim().is_empty() { execute::library_dir(&self.data_dir) } else { s.uefi_dir.trim().into() };
+        self.backups = if s.backup_dir.trim().is_empty() {
+            execute::backup_dir(&self.data_dir)
+        } else {
+            s.backup_dir.trim().into()
+        };
+    }
     pub fn library(&self) -> Library {
-        Library::new(execute::library_dir(&self.data_dir))
+        Library::new(self.images.clone())
     }
 }
 
@@ -246,6 +263,9 @@ pub struct App {
     pub image_tags: String,
     pub builds: Option<Builds>,
     pub token: String,
+    pub show_token: bool,
+    auto_prompted: bool,
+    unpin: bool,
 
     pub backups: Vec<Backup>,
     pub backup: Option<PathBuf>,
@@ -264,7 +284,13 @@ pub struct App {
 impl App {
     pub fn new(ctx: egui::Context, core: Core, settings: Settings, demo: bool) -> Self {
         let (sender, events) = channel();
-        let token = settings::token_from_environment();
+        let token = if !demo && settings.github_token.is_empty() {
+            settings::token_from_environment()
+        } else {
+            settings.github_token.clone()
+        };
+        let mut core = core;
+        core.folders(&settings);
         core.log.register_secret(&token);
         let pin = DevicePin::new((!demo).then(|| settings.last_serial.clone()));
         let mut app = Self {
@@ -299,6 +325,9 @@ impl App {
             image_note: String::new(),
             image_tags: String::new(),
             builds: None,
+            auto_prompted: false,
+            unpin: false,
+            show_token: false,
             token: token.expose().to_owned(),
             backups: Vec::new(),
             backup: None,
@@ -366,6 +395,24 @@ impl App {
         while let Ok(event) = self.events.try_recv() {
             self.receive(event);
         }
+        if !self.settings.auto_gadget {
+            self.auto_prompted = false;
+        }
+        if self.settings.auto_gadget
+            && !self.auto_prompted
+            && self.plan.is_none()
+            && self.operation.is_none()
+            && self.result.is_none()
+            && self.notice.is_none()
+            && !self.is_running(Task::Phone)
+            && !self.is_running(Task::Probe)
+            && self.phone.as_ref().is_some_and(|i| i.mass_storage == MassStorage::Off)
+            && let Some(device) = self.device().filter(|d| d.mode == DeviceMode::Recovery)
+        {
+            let plan = woa_core::plan::mass_storage(device);
+            self.auto_prompted = true;
+            self.propose(plan);
+        }
         let due = self.last_poll.is_none_or(|at| at.elapsed() >= POLL);
         if due && self.polling && self.operation.is_none() && !self.is_running(Task::Probe) {
             self.last_poll = Some(Instant::now());
@@ -390,13 +437,24 @@ impl App {
         if self.settings != self.saved && !self.demo {
             match self.settings.save(&self.core.data_dir) {
                 Ok(()) => self.core.log.info("設定を保存しました"),
-                Err(e) => self.notice = Some(format!("設定を保存できません: {e}")),
+                Err(e) => {
+                    self.notice = Some(format!("設定を保存できません: {e}"));
+                    self.settings.github_token = self.saved.github_token.clone();
+                    return;
+                }
             }
         }
         if (&self.settings.adb_path, &self.settings.fastboot_path) != (&self.saved.adb_path, &self.saved.fastboot_path)
             && !self.demo
         {
             self.core = Core::real(self.core.log.clone(), self.core.data_dir.clone(), &self.settings);
+        }
+        self.core.folders(&self.settings);
+        if self.settings.uefi_dir != self.saved.uefi_dir {
+            self.reload_images();
+        }
+        if self.settings.backup_dir != self.saved.backup_dir {
+            self.reload_backups();
         }
         self.saved = self.settings.clone();
     }
@@ -405,15 +463,30 @@ impl App {
         match event {
             Event::Probe(result) => {
                 self.running.remove(&Task::Probe);
-                self.pin_state = self.pin.update(&result.devices);
+                let previous = self.phone_key.clone();
+                self.pin_state = if self.unpin && !result.devices.is_empty() {
+                    PinState::Choose(result.devices.clone())
+                } else {
+                    self.pin.update(&result.devices)
+                };
                 self.probe = result;
+                if previous.is_some() && previous != self.device().map(|d| (d.serial.clone(), d.mode)) {
+                    self.auto_prompted = false;
+                }
                 self.follow_phone();
             }
             Event::Elevated(elevated) => self.elevated = Some(elevated),
             Event::Phone(serial, result) => {
                 let info = self.finish(Task::Phone, result);
                 // The user may have chosen another phone meanwhile.
-                self.phone = info.filter(|_| self.pin.serial() == Some(&serial));
+                if self.device().is_none_or(|d| d.serial != serial || d.mode != DeviceMode::Recovery) {
+                    self.read_phone();
+                    return;
+                }
+                self.phone = info;
+                if self.phone.as_ref().is_some_and(|i| matches!(i.mass_storage, MassStorage::On(_))) {
+                    self.find_volumes();
+                }
                 if let Some(info) = &self.phone {
                     self.to_save.retain(|n| info.gpt.primary.partition(n).is_some());
                 }
@@ -421,6 +494,21 @@ impl App {
             Event::Volumes(result) => {
                 if let Some(volumes) = self.finish(Task::Volumes, result) {
                     let (win, esp) = volumes.suggestion();
+                    if let Some(d) = &volumes.gadget {
+                        if self.phone.as_ref().is_none_or(|i| !d.matches(&i.gpt)) {
+                            self.volumes = None;
+                            return;
+                        }
+                        if self.target_kind == TargetKind::Offline
+                            && (win.map(|l| format!("{l}:")).unwrap_or_default() != self.settings.win_drive
+                                || esp.map(|l| format!("{l}:")).unwrap_or_default() != self.settings.esp_drive)
+                        {
+                            self.driver = None;
+                            self.doctor = None;
+                        }
+                        self.settings.win_drive.clear();
+                        self.settings.esp_drive.clear();
+                    }
                     if let Some(win) = win {
                         self.settings.win_drive = format!("{win}:");
                     }
@@ -504,14 +592,18 @@ impl App {
     }
 
     pub fn select_device(&mut self, serial: &str) {
+        self.unpin = false;
         self.pin.select(serial);
         self.pin_state = self.pin.update(&self.probe.devices);
         self.phone_key = None;
+        self.auto_prompted = false;
         self.follow_phone();
     }
 
     pub fn forget_device(&mut self) {
+        self.unpin = true;
         self.pin.clear();
+        self.volumes = None;
         self.settings.last_serial.clear();
         self.pin_state = PinState::Empty;
         self.phone = None;
@@ -523,9 +615,13 @@ impl App {
     fn follow_phone(&mut self) {
         let key = self.device().map(|d| (d.serial.clone(), d.mode));
         if key == self.phone_key {
+            if self.settings.auto_gadget && self.phone.is_none() && self.mode() == Some(DeviceMode::Recovery) {
+                self.read_phone();
+            }
             return;
         }
         self.phone = None;
+        self.volumes = None;
         self.errors.remove(&Task::Phone);
         if let Some((serial, mode)) = &key {
             self.settings.last_serial.clone_from(serial);
@@ -536,6 +632,12 @@ impl App {
         self.phone_key = key;
     }
 
+    pub fn rescan(&mut self) {
+        self.last_poll = None;
+        self.phone_key = None;
+        self.phone = None;
+        self.volumes = None;
+    }
     pub fn read_phone(&mut self) {
         let Some(serial) = self.device().filter(|d| d.mode == DeviceMode::Recovery).map(|d| d.serial.clone()) else {
             return;
@@ -667,6 +769,11 @@ impl App {
         self.reload_images();
     }
 
+    pub fn store_token(&mut self) {
+        self.settings.github_token = self.secret();
+        self.show_token = false;
+        self.save_settings();
+    }
     fn secret(&self) -> Secret {
         let secret = Secret::new(self.token.as_str());
         self.core.log.register_secret(&secret);
@@ -696,7 +803,7 @@ impl App {
     // ------------------------------------------------------------------------------------------ backups
 
     pub fn reload_backups(&mut self) {
-        self.backups = Backup::find_all(&execute::backup_dir(&self.core.data_dir));
+        self.backups = Backup::find_all(&self.core.backups);
         if self.selected_backup().is_none() {
             self.backup = self.backups.first().map(|b| b.dir.clone());
         }
@@ -718,7 +825,9 @@ impl App {
                 Field::Wim => dialog.add_filter("Windows イメージ", &["wim", "esd"]).pick_file(),
                 Field::Unattend | Field::Credential => dialog.add_filter("XML", &["xml"]).pick_file(),
                 Field::Adb | Field::Fastboot => dialog.pick_file(),
-                Field::Config | Field::BackupFolder | Field::Drivers => dialog.pick_folder(),
+                Field::BackupDir | Field::UefiDir | Field::Config | Field::BackupFolder | Field::Drivers => {
+                    dialog.pick_folder()
+                }
                 Field::LogExport => dialog.set_file_name("woa-toolbox.log").save_file(),
             };
             Event::Picked(field, path)
@@ -746,6 +855,8 @@ impl App {
             Field::Wim => self.wizard.wim = text,
             Field::Drivers => self.wizard.drivers = text,
             Field::Unattend => self.wizard.unattend = text,
+            Field::BackupDir => self.settings.backup_dir = text,
+            Field::UefiDir => self.settings.uefi_dir = text,
             Field::Credential => self.settings.winrm_credential_xml = text,
             Field::Adb => self.settings.adb_path = text,
             Field::Fastboot => self.settings.fastboot_path = text,
@@ -802,8 +913,9 @@ impl App {
             });
         let ctx = self.ctx.clone();
         self.spawn(Task::Operation, move |core, sender| {
-            let executor =
-                Executor::new(core.runner.clone(), core.log.clone(), &core.data_dir).with_poll_interval(core.wait);
+            let executor = Executor::new(core.runner.clone(), core.log.clone(), &core.data_dir)
+                .with_folders(core.backups.clone(), core.images.clone())
+                .with_poll_interval(core.wait);
             let result = executor.run(confirmed, &mut |progress| {
                 let _ = sender.send(Event::Progress(progress));
                 ctx.request_repaint();

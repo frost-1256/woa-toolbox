@@ -94,7 +94,7 @@ impl Shots {
         };
         let Some(prepared) = self.prepared else {
             theme::set_dark(ctx, !light);
-            let size = if *narrow { vec2(480.0, 900.0) } else { vec2(1180.0, 900.0) };
+            let size = if *narrow { vec2(480.0, 900.0) } else { vec2(1180.0, 820.0) };
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
             prepare(app);
             self.prepared = Some(Instant::now());

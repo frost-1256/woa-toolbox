@@ -4,7 +4,7 @@ use woa_core::plan;
 
 use super::{no_phone, task_error};
 use crate::state::{App, TargetKind, Task, View};
-use crate::theme::{badge, bold, button, facts, link, notice, palette, primary, section, title, weak};
+use crate::theme::{badge, bold, button, facts, link, palette, primary, section, weak};
 
 enum Act {
     Select(String),
@@ -16,12 +16,105 @@ enum Act {
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
-    title(ui, "ホーム", "端末の状態と、よく使う操作です。");
+    ui.heading("ホーム");
     let mut act = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(bold("端末一覧"));
+        if button(ui, !app.is_running(Task::Probe), "再検出").clicked() {
+            app.rescan();
+        }
+        if let PinState::Absent(_) = app.pin_state
+            && button(ui, true, "選択解除").clicked()
+        {
+            act = Some(Act::Forget);
+        }
+    });
+    let narrow = ui.available_width() < 500.;
+    egui::Grid::new("devices").spacing([8., 6.]).min_row_height(30.).show(ui, |ui| {
+        for d in &app.probe.devices {
+            let selected = app.device().is_some_and(|a| a.serial == d.serial);
+            if narrow {
+                ui.vertical(|ui| {
+                    ui.add(egui::Label::new(&d.serial).extend());
+                    weak(ui, d.mode.to_string());
+                });
+            } else {
+                ui.add(egui::Label::new(&d.serial).extend());
+                ui.add(egui::Label::new(d.mode.to_string()).extend());
+            }
+            let product = if selected { app.phone.as_ref().map(|i| i.product.as_str()) } else { None };
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(product.or(d.product.as_deref()).unwrap_or("—")).color(palette(ui).weak),
+                )
+                .extend(),
+            );
+            if selected {
+                badge(ui, "選択中", palette(ui).good);
+            } else {
+                ui.label("");
+            }
+            if button(ui, true, if selected { "選択解除" } else { "選択" }).clicked() {
+                act = Some(if selected { Act::Forget } else { Act::Select(d.serial.clone()) });
+            }
+            ui.end_row();
+        }
+    });
     phone(app, ui, &mut act);
+    section(ui, "USB Gadget (Mass Storage)");
+    ui.horizontal_wrapped(|ui| {
+        let p = palette(ui);
+        let status = app.phone.as_ref().map(|i| &i.mass_storage);
+        match status {
+            Some(MassStorage::On(path)) => {
+                badge(ui, "ON", p.good);
+                weak(ui, path);
+            }
+            Some(MassStorage::Off) => {
+                badge(ui, "OFF", p.warn);
+            }
+            None => {
+                badge(ui, "不明", p.weak);
+            }
+        }
+        if primary(
+            ui,
+            app.mode() == Some(DeviceMode::Recovery) && !matches!(status, Some(MassStorage::On(_))),
+            "USB Gadget (Mass Storage) を有効化",
+        )
+        .clicked()
+            && let Some(d) = app.device()
+        {
+            act = Some(Act::MassStorage(d.clone()));
+        }
+    });
+    ui.horizontal(|ui| {
+        let (rect, switch) = ui.allocate_exact_size(egui::vec2(34., 18.), egui::Sense::click());
+        let label = ui.add(
+            egui::Label::new("Recovery で USB Gadget (Mass Storage) を自動有効化").sense(egui::Sense::click()).wrap(),
+        );
+        if switch.union(label).on_hover_text("OFF の場合に確認画面を自動表示").clicked() {
+            app.settings.auto_gadget = !app.settings.auto_gadget;
+            app.save_settings();
+        }
+        let p = palette(ui);
+        let on = app.settings.auto_gadget;
+        ui.painter().rect_filled(rect, 9., if on { p.good } else { p.weak });
+        ui.painter().circle_filled(
+            egui::pos2(if on { rect.right() - 9. } else { rect.left() + 9. }, rect.center().y),
+            7.,
+            p.back,
+        );
+    });
+    if matches!(app.phone.as_ref().map(|i| &i.mass_storage), Some(MassStorage::On(_))) {
+        if super::task_button(app, ui, Task::Volumes, "ディスクを再検出", false) {
+            app.find_volumes();
+        }
+        super::disk_controls(app, ui);
+    }
     actions(app, ui, &mut act);
     environment(app, ui);
-    safety(ui);
+
     match act {
         Some(Act::Select(serial)) => app.select_device(&serial),
         Some(Act::Forget) => app.forget_device(),
@@ -37,28 +130,9 @@ fn phone(app: &App, ui: &mut Ui, act: &mut Option<Act>) {
     let p = palette(ui);
     match &app.pin_state {
         PinState::Connected(device) => {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(bold(device.mode.to_string()).size(28.0));
-                let known =
-                    !matches!(device.mode, DeviceMode::Unauthorized | DeviceMode::Offline | DeviceMode::Unknown);
-                badge(ui, if known { "接続中" } else { "要確認" }, if known { p.good } else { p.warn });
-            });
             if device.mode == DeviceMode::Unauthorized {
-                weak(ui, "端末の画面で「USB デバッグを許可」を選んでください");
+                weak(ui, "端末で USB デバッグを許可してください");
             }
-            let product = app.phone.as_ref().map(|i| i.product.clone()).or_else(|| device.product.clone());
-            let mut rows = vec![("シリアル", device.serial.clone())];
-            rows.extend(product.map(|p| ("製品", p)));
-            if let Some(info) = &app.phone {
-                rows.push((
-                    "Mass Storage",
-                    match &info.mass_storage {
-                        MassStorage::On(disk) => format!("有効（{disk}）"),
-                        MassStorage::Off => "無効".into(),
-                    },
-                ));
-            }
-            facts(ui, "phone", rows);
             if let Some(info) = &app.phone {
                 ui.horizontal_wrapped(|ui| {
                     weak(ui, "GPT");
@@ -66,48 +140,29 @@ fn phone(app: &App, ui: &mut Ui, act: &mut Option<Act>) {
                     if info.gpt.consistent() {
                         badge(ui, "CRC 正常", p.good);
                     } else {
-                        badge(ui, "写しが不一致", p.bad);
+                        badge(ui, "GPT バックアップ不一致", p.bad);
                     }
-                    if link(ui, "詳しく見る").clicked() {
+                    if link(ui, "詳細").clicked() {
                         *act = Some(Act::Open(View::Partitions));
                     }
                 });
             } else if app.is_running(Task::Phone) {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
-                    weak(ui, "GPT を読んでいます");
+                    weak(ui, "GPT 読み込み中");
                 });
             }
             task_error(app, ui, Task::Phone);
         }
-        PinState::Choose(devices) => {
-            ui.label(bold("どの端末を使いますか？").size(20.0));
-            for device in devices {
-                ui.horizontal(|ui| {
-                    if button(ui, true, "これを使う").clicked() {
-                        *act = Some(Act::Select(device.serial.clone()));
-                    }
-                    ui.label(&device.serial);
-                    weak(ui, device.mode.to_string());
-                });
-            }
+        _ => {
+            weak(ui, no_phone(app));
         }
-        PinState::Empty | PinState::Absent(_) => {
-            ui.label(bold(no_phone(app)).size(20.0));
-            weak(ui, "USB でつなぐと自動で見つけます。再起動の間も、同じ端末が戻るまで待ちます。");
-        }
-    }
-    if app.pin_state != PinState::Empty && link(ui, "端末の選択を解除").clicked() {
-        *act = Some(Act::Forget);
     }
 }
 
 fn actions(app: &App, ui: &mut Ui, act: &mut Option<Act>) {
-    section(ui, "次の操作");
+    section(ui, "端末操作");
     let Some(device) = app.device() else {
-        ui.horizontal_wrapped(|ui| {
-            weak(ui, "端末をつながなくても、WinRM 経由の診断と UEFI イメージの準備はできます。");
-        });
         ui.horizontal_wrapped(|ui| {
             for view in [View::Doctor, View::Uefi] {
                 if button(ui, true, &format!("{}を開く", view.label())).clicked() {
@@ -120,22 +175,16 @@ fn actions(app: &App, ui: &mut Ui, act: &mut Option<Act>) {
     let reboot = |target| Some(Act::Reboot(device.clone(), target));
     ui.horizontal_wrapped(|ui| match device.mode {
         DeviceMode::Recovery => {
-            if primary(ui, true, "PC にディスクを接続")
-                .on_hover_text("リカバリの Mass Storage を有効にします")
-                .clicked()
-            {
-                *act = Some(Act::MassStorage(device.clone()));
-            }
             if button(ui, true, "バックアップ").clicked() {
                 *act = Some(Act::Open(View::Partitions));
             }
-            if button(ui, true, "fastboot で再起動").clicked() {
+            if button(ui, true, "fastboot へ再起動").clicked() {
                 *act = reboot(RebootTarget::Bootloader);
             }
-            if button(ui, true, "リカバリを再起動").clicked() {
+            if button(ui, true, "Recovery を再起動").clicked() {
                 *act = reboot(RebootTarget::Recovery);
             }
-            if button(ui, true, "読み直す").clicked() {
+            if button(ui, true, "再読み込み").clicked() {
                 *act = Some(Act::Refresh);
             }
         }
@@ -143,7 +192,7 @@ fn actions(app: &App, ui: &mut Ui, act: &mut Option<Act>) {
             if primary(ui, true, "UEFI を RAM から起動").clicked() {
                 *act = Some(Act::Open(View::Uefi));
             }
-            if button(ui, true, "リカバリで再起動").clicked() {
+            if button(ui, true, "Recovery へ再起動").clicked() {
                 *act = reboot(RebootTarget::Recovery);
             }
             if button(ui, true, "通常起動").clicked() {
@@ -151,10 +200,10 @@ fn actions(app: &App, ui: &mut Ui, act: &mut Option<Act>) {
             }
         }
         DeviceMode::Android => {
-            if primary(ui, true, "リカバリで再起動").clicked() {
+            if primary(ui, true, "Recovery へ再起動").clicked() {
                 *act = reboot(RebootTarget::Recovery);
             }
-            if button(ui, true, "fastboot で再起動").clicked() {
+            if button(ui, true, "fastboot へ再起動").clicked() {
                 *act = reboot(RebootTarget::Bootloader);
             }
         }
@@ -165,8 +214,8 @@ fn actions(app: &App, ui: &mut Ui, act: &mut Option<Act>) {
 }
 
 fn environment(app: &App, ui: &mut Ui) {
-    section(ui, "つながり");
-    let tool = |ok: bool| if ok { "使えます" } else { "見つかりません" };
+    section(ui, "接続・環境");
+    let tool = |ok: bool| if ok { "利用可能" } else { "未検出" };
     let windows = match (&app.doctor, app.target_kind) {
         (Some(d), _) => format!("{} — 診断済み", d.target.label()),
         (None, TargetKind::WinRm) => format!("WinRM（{}） — 未確認", app.settings.winrm_computer),
@@ -174,7 +223,7 @@ fn environment(app: &App, ui: &mut Ui) {
     };
     let admin = match app.elevated {
         Some(true) => "あり",
-        Some(false) => "なし（オフラインの診断と修復には必要です）",
+        Some(false) => "なし（オフライン操作に必要）",
         None => "確認中",
     };
     facts(
@@ -184,38 +233,7 @@ fn environment(app: &App, ui: &mut Ui) {
             ("adb", tool(app.probe.adb_available).to_owned()),
             ("fastboot", tool(app.probe.fastboot_available).to_owned()),
             ("端末の Windows", windows),
-            ("管理者の権限", admin.to_owned()),
+            ("管理者権限", admin.to_owned()),
         ],
     );
-}
-
-fn safety(ui: &mut Ui) {
-    section(ui, "2026-12-26 時点の要点");
-    let color = palette(ui).warn;
-    notice(ui, color, |ui| {
-        for (head, text) in [
-            (
-                "0x101 は解決済み。",
-                "原因は UEFI の IRM スタブでした。修正入りの UEFI なら 8 コアで動き、numproc の制限は不要です。",
-            ),
-            (
-                "UEFI は RAM からだけ起動します。",
-                "端末のブート領域には書き込みません。super と abl などのファームウェアは、このアプリからは変更できません。",
-            ),
-            (
-                "spacewar-apply.ps1 は使わないでください。",
-                "値を書く前にレジストリキーを作り直すため、中の値とサブキーが消えます。修復はドクターから行ってください。",
-            ),
-            (
-                "画面が出ないときは WARP に戻せます。",
-                "「GPU ドライバー」の緊急フォールバックは、オフラインでも使えます。",
-            ),
-        ] {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(bold(head));
-                ui.label(text);
-            });
-        }
-    });
 }

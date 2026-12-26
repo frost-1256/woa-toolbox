@@ -447,7 +447,11 @@ impl Phone {
     }
 
     pub fn mass_storage(&self) -> Result<MassStorage> {
-        let lun = self.shell(&DeviceShell::LunFile).unwrap_or_default();
+        let lun = match self.shell(&DeviceShell::LunFile) {
+            Ok(lun) => lun,
+            Err(e) if e.to_string().contains("No such file or directory") => return Ok(MassStorage::Off),
+            Err(e) => return Err(e),
+        };
         if lun.is_empty() {
             return Ok(MassStorage::Off);
         }

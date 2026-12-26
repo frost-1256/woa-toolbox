@@ -191,7 +191,7 @@ fn plan(app: &mut App, ctx: &egui::Context) {
             } else {
                 primary(ui, ready, "確認して実行").clicked()
             };
-            cancel = button(ui, true, "やめる").clicked();
+            cancel = button(ui, true, "キャンセル").clicked();
             if left == 0 {
                 ui.colored_label(p.bad, "期限切れです。もう一度計画を作ってください");
             } else {
@@ -310,8 +310,17 @@ fn path_row(
     field: Field,
     value: fn(&mut App) -> &mut String,
 ) {
-    weak(ui, label);
+    let stacked = ui.available_width() < 500.;
+    if stacked {
+        weak(ui, label);
+    }
     ui.horizontal(|ui| {
+        if !stacked {
+            ui.allocate_ui(egui::vec2(128., 30.), |ui| {
+                ui.set_width(128.);
+                weak(ui, label);
+            });
+        }
         let width = (ui.available_width() - 90.0).clamp(120.0, 520.0);
         ui.add(TextEdit::singleline(value(app)).hint_text(hint).desired_width(width));
         if button(ui, !app.is_running(Task::Pick), "選ぶ").clicked() {
@@ -325,8 +334,8 @@ fn target_picker(app: &mut App, ui: &mut Ui) {
     let p = palette(ui);
     ui.horizontal_wrapped(|ui| {
         for (kind, label, about) in [
-            (TargetKind::Offline, "オフライン", "リカバリの Mass Storage で PC につないだディスク"),
-            (TargetKind::WinRm, "WinRM", "ネットワークでつながった、起動中の端末"),
+            (TargetKind::Offline, "オフライン", "Recovery USB Gadget"),
+            (TargetKind::WinRm, "WinRM", "ネットワーク経由の Windows"),
             (TargetKind::Local, "この端末", "このアプリを端末の Windows で動かしているとき"),
         ] {
             if ui.selectable_label(app.target_kind == kind, label).on_hover_text(about).clicked()
@@ -344,7 +353,7 @@ fn target_picker(app: &mut App, ui: &mut Ui) {
                     ui.label(label);
                     ui.add(TextEdit::singleline(value).desired_width(40.0).char_limit(3));
                 }
-                if task_button(app, ui, Task::Volumes, "自動で探す", false) {
+                if task_button(app, ui, Task::Volumes, "ディスク検出", false) {
                     app.find_volumes();
                 }
             }
@@ -360,27 +369,15 @@ fn target_picker(app: &mut App, ui: &mut Ui) {
             TargetKind::Local => {}
         }
     });
-    if app.target_kind == TargetKind::Offline
-        && let Some(volumes) = &app.volumes
-    {
-        let text = match (volumes.gadget_disks, volumes.suggestion()) {
-            (0, _) => "端末のディスクが見つかりません。リカバリで Mass Storage を有効にしてください".to_owned(),
-            (_, (Some(win), Some(esp))) => format!("端末のディスクを見つけました: Windows {win}: / ESP {esp}:"),
-            (_, (Some(win), None)) if volumes.esp_without_letter > 0 => {
-                format!("Windows は {win}: です。ESP にドライブ文字がないため、「ディスクの管理」で割り当ててください")
-            }
-            _ => {
-                "端末のディスクはありますが、Windows と ESP を特定できません。ドライブを直接入力してください".to_owned()
-            }
-        };
-        weak(ui, text);
+    if app.target_kind == TargetKind::Offline {
+        disk_controls(app, ui);
     }
     if app.needs_elevation() {
         ui.add_space(4.0);
         notice(ui, p.warn, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label("レジストリの読み書きには管理者の権限が必要です。");
-                if task_button(app, ui, Task::Elevate, "管理者として開き直す", false) {
+                ui.label("レジストリ操作には管理者権限が必要です");
+                if task_button(app, ui, Task::Elevate, "管理者として再起動", false) {
                     app.restart_elevated();
                 }
             });
@@ -394,9 +391,55 @@ fn no_phone(app: &App) -> String {
         PinState::Empty if !app.probe.adb_available && !app.probe.fastboot_available => {
             "adb と fastboot が見つかりません。「ログと設定」で場所を指定してください".into()
         }
-        PinState::Empty => "端末がつながっていません".into(),
-        PinState::Absent(serial) => format!("端末 {serial} を待っています"),
-        PinState::Choose(_) => "端末が複数あります。ホームで使う端末を選んでください".into(),
+        PinState::Empty => "端末未接続".into(),
+        PinState::Absent(serial) => format!("{serial} の再接続待ち"),
+        PinState::Choose(_) => "ホームで端末を選択".into(),
         PinState::Connected(device) => device.mode.to_string(),
+    }
+}
+
+fn disk_controls(app: &mut App, ui: &mut Ui) {
+    task_error(app, ui, Task::Volumes);
+    let Some(volumes) = &app.volumes else { return };
+    let Some(d) = &volumes.gadget else {
+        if let (Some(win), Some(esp)) = volumes.suggestion() {
+            weak(ui, format!("WIN {win}:   ESP {esp}:"));
+            return;
+        }
+        weak(
+            ui,
+            match volumes.gadget_disks {
+                0 => "USB Gadget 未検出",
+                1 => "WIN / ESP を識別できません",
+                _ => "USB Gadget が複数接続されています",
+            },
+        );
+        return;
+    };
+    let (Some(phone), Some(device)) = (&app.phone, app.device()) else {
+        weak(ui, "Recovery 端末を選択してください");
+        return;
+    };
+    if !d.matches(&phone.gpt) {
+        weak(ui, "GPT 不一致");
+        return;
+    }
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        let letter = |l: Option<char>| l.map_or("未割当".to_owned(), |l| format!("{l}:"));
+        ui.label(format!("WIN {}   ESP {}", letter(d.letters[0]), letter(d.letters[1])));
+        let ready = app.elevated == Some(true) && !app.is_running(Task::Volumes);
+        if d.letters.contains(&None) && button(ui, ready, "WIN / ESP をマウント").clicked() {
+            action = Some(true);
+        }
+        if d.letters.iter().any(Option::is_some) && button(ui, ready, "マウント解除").clicked() {
+            action = Some(false);
+        }
+        if app.elevated == Some(false) {
+            weak(ui, "管理者権限が必要です");
+        }
+    });
+    if let Some(mount) = action {
+        app.propose(woa_core::plan::gadget_letters(device, &phone.gpt, volumes, mount));
     }
 }

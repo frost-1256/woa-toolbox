@@ -11,11 +11,7 @@ use crate::state::{App, Field, TargetKind, Task};
 use crate::theme::{badge, button, facts, notice, palette, primary, section, signal, title, weak};
 
 pub fn show(app: &mut App, ui: &mut Ui) {
-    title(
-        ui,
-        "パーティション",
-        "GPT を確認し、バックアップと復元を行います。super やファームウェアの領域は常に保護されています。",
-    );
+    title(ui, "パーティション", "GPT・バックアップ・復元（super / ファームウェア保護）");
     table(app, ui);
     save(app, ui);
     restore(app, ui);
@@ -29,7 +25,7 @@ fn table(app: &mut App, ui: &mut Ui) {
         if app.is_running(Task::Phone) {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new());
-                ui.label("GPT を読んでいます");
+                ui.label("GPT 読み込み中");
             });
         } else {
             weak(ui, format!("端末をリカバリにすると GPT を読みます（現在: {}）", no_phone(app)));
@@ -43,8 +39,8 @@ fn table(app: &mut App, ui: &mut Ui) {
         badge(ui, "プライマリ CRC 正常", p.good);
         match &gpt.backup {
             Ok(_) if gpt.consistent() => badge(ui, "バックアップ CRC 正常", p.good),
-            Ok(_) => badge(ui, "バックアップの内容が違う", p.bad),
-            Err(_) => badge(ui, "バックアップが壊れている", p.bad),
+            Ok(_) => badge(ui, "GPT バックアップ不一致", p.bad),
+            Err(_) => badge(ui, "GPT バックアップ破損", p.bad),
         };
         weak(
             ui,
@@ -163,12 +159,12 @@ fn rows(app: &mut App, ui: &mut Ui, gpt: &GptPair) {
 }
 
 fn save(app: &mut App, ui: &mut Ui) {
-    section(ui, "バックアップを作る");
-    weak(ui, "GPT は毎回保存します。persist は端末固有のデータなので、作業を始める前に必ず保存してください。");
+    section(ui, "バックアップ作成");
+    weak(ui, "GPT は自動保存。端末固有の persist も作業前に保存してください。");
     let mut proposal = None;
     ui.horizontal_wrapped(|ui| {
         let ready = app.phone.is_some();
-        if button(ui, ready, "persist を選ぶ").clicked() {
+        if button(ui, ready, "persist を選択").clicked() {
             app.to_save.insert("persist".into());
         }
         let count = app.to_save.len();
@@ -298,13 +294,10 @@ fn lineage(app: &mut App, ui: &mut Ui) {
 fn windows(app: &mut App, ui: &mut Ui) {
     section(ui, "Windows をインストール");
     ui.collapsing("インストールの手順", |ui| {
-        weak(
-            ui,
-            "ARM64 の install.wim を空の win ボリュームに展開し、起動の設定と既知の問題の対処までまとめて行います。",
-        );
+        weak(ui, "空の WIN に ARM64 イメージを展開し、起動設定と修正を適用します。");
         if app.target_kind == TargetKind::Offline {
             target_picker(app, ui);
-        } else if button(ui, true, "PC につないだディスクを使う").clicked() {
+        } else if button(ui, true, "オフラインディスクを選択").clicked() {
             app.target_kind = TargetKind::Offline;
         }
         path_row(app, ui, "install.wim", "D:\\sources\\install.wim", Field::Wim, |a| &mut a.wizard.wim);
@@ -312,13 +305,13 @@ fn windows(app: &mut App, ui: &mut Ui) {
             ui.label("イメージ番号");
             ui.add(DragValue::new(&mut app.wizard.index).range(1..=99));
         });
-        path_row(app, ui, "ドライバーのフォルダ（任意）", "", Field::Drivers, |a| &mut a.wizard.drivers);
+        path_row(app, ui, "ドライバー（任意）", "", Field::Drivers, |a| &mut a.wizard.drivers);
         path_row(app, ui, "unattend.xml（任意）", "", Field::Unattend, |a| &mut a.wizard.unattend);
-        path_row(app, ui, "Wi-Fi の構成バックアップ（推奨）", "ドクターで保存したフォルダ", Field::Config, config_text);
+        path_row(app, ui, "Wi-Fi 構成（推奨）", "ドクターで保存したフォルダ", Field::Config, config_text);
         let ready = !app.wizard.wim.is_empty() && !app.needs_elevation();
         let red: Color32 = palette(ui).bad;
         if signal(ui, ready, "計画を見る", red)
-            .on_disabled_hover_text("install.wim の指定と、管理者の権限が必要です")
+            .on_disabled_hover_text("install.wim の指定と、管理者権限が必要です")
             .clicked()
         {
             let proposal = install_request(app).and_then(|r| plan::install_windows(&r));

@@ -5,10 +5,10 @@ use woa_core::plan;
 
 use super::{no_phone, task_button, task_error};
 use crate::state::{App, Field, Task};
-use crate::theme::{badge, button, facts, notice, palette, primary, section, title, weak};
+use crate::theme::{badge, button, facts, palette, primary, section, title, weak};
 
 pub fn show(app: &mut App, ui: &mut Ui) {
-    title(ui, "UEFI", "UEFI イメージを管理し、RAM から起動します。端末のストレージには書き込みません。");
+    title(ui, "UEFI", "イメージ管理・RAM 起動（端末への書き込みなし）");
     library(app, ui);
     selected(app, ui);
     builds(app, ui);
@@ -17,7 +17,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 fn library(app: &mut App, ui: &mut Ui) {
     section(ui, "ライブラリ");
     if app.images.is_empty() {
-        weak(ui, "イメージがまだありません。ファイルを追加するか、下の GitHub Actions からダウンロードしてください。");
+        weak(ui, "イメージ未登録");
     }
     let mut chosen = None;
     for entry in &app.images {
@@ -55,7 +55,7 @@ fn irm_badge(ui: &mut Ui, fixed: Option<bool>) {
 
 fn selected(app: &mut App, ui: &mut Ui) {
     let Some(entry) = app.selected_image().cloned() else { return };
-    section(ui, "選んだイメージ");
+    section(ui, "選択中のイメージ");
     let mut rows = vec![
         ("ファイル", entry.file.clone()),
         ("SHA-256", entry.info.sha256.clone()),
@@ -77,7 +77,7 @@ fn selected(app: &mut App, ui: &mut Ui) {
     let mut proposal = None;
     ui.horizontal_wrapped(|ui| {
         let device = app.device().filter(|d| d.mode == DeviceMode::Fastboot).cloned();
-        if primary(ui, device.is_some(), "RAM から起動する計画を見る").clicked()
+        if primary(ui, device.is_some(), "RAM 起動の確認").clicked()
             && let Some(device) = &device
         {
             let library = app.core.library();
@@ -97,7 +97,7 @@ fn selected(app: &mut App, ui: &mut Ui) {
 fn builds(app: &mut App, ui: &mut Ui) {
     section(ui, "GitHub Actions（frost-1256/Mu-Silicium）");
     ui.horizontal_wrapped(|ui| {
-        if task_button(app, ui, Task::Builds, "ビルドの一覧を取得", app.builds.is_none()) {
+        if task_button(app, ui, Task::Builds, "ビルド一覧を取得", app.builds.is_none()) {
             app.load_builds();
         }
         if app.is_running(Task::Download) {
@@ -105,23 +105,13 @@ fn builds(app: &mut App, ui: &mut Ui) {
             weak(ui, "ダウンロードしています");
         }
     });
-    if app.token.is_empty() {
-        weak(
-            ui,
-            "一覧はトークンなしで見られます。ダウンロードには、「ログと設定」で GitHub トークンの入力が必要です。",
-        );
-    }
+    super::logs::token(app, ui);
     task_error(app, ui, Task::Builds);
     task_error(app, ui, Task::Download);
     let Some(list) = &app.builds else { return };
     if let Some(warning) = list.warning() {
         let color = palette(ui).warn;
-        notice(ui, color, |ui| {
-            ui.label(warning);
-            if let Some(head) = &list.main_head {
-                weak(ui, format!("main の最新コミット: {}", &head[..head.len().min(8)]));
-            }
-        });
+        ui.colored_label(color, warning);
     }
     let best = list.recommended().map(|b| b.run_number);
     let free = !app.is_running(Task::Download) && !app.token.is_empty();

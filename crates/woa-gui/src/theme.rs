@@ -234,7 +234,7 @@ pub fn title(ui: &mut Ui, text: &str, about: &str) {
 
 /// The heading of a part of a view.
 pub fn section(ui: &mut Ui, text: &str) {
-    ui.add_space(18.0);
+    ui.add_space(12.0);
     ui.label(bold(text).size(16.0));
     ui.add_space(2.0);
 }
@@ -318,7 +318,7 @@ pub fn code(ui: &mut Ui, lines: &[impl AsRef<str>]) {
 
 /// Name and value lines with aligned columns.
 pub fn facts<'a>(ui: &mut Ui, id: &str, rows: impl IntoIterator<Item = (&'a str, String)>) {
-    egui::Grid::new(id).num_columns(2).min_row_height(20.0).spacing([20.0, 6.0]).show(ui, |ui| {
+    egui::Grid::new(id).num_columns(2).min_row_height(24.0).spacing([20.0, 6.0]).show(ui, |ui| {
         for (name, value) in rows {
             // Without this the column shrinks until every name breaks.
             ui.add(Label::new(RichText::new(name).color(palette(ui).weak)).extend());

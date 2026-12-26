@@ -206,12 +206,12 @@ fn a_repair_needs_preview_and_confirmation() {
     let failed = b.app.doctor.as_ref().unwrap().report.count(Status::Fail);
     assert!(failed >= 5);
     let count = b.app.selected.len();
-    let button = format!("選んだ {count} 項目の修復計画を見る");
+    let button = format!("修復計画を確認（{count} 項目）");
     b.click(&button);
     assert!(b.app.plan.is_some() && b.shows("numproc") && b.shows("リスク 中"), "{}", b.text());
     assert!(!b.applied(), "the preview changes nothing");
 
-    b.click("やめる");
+    b.click("キャンセル");
     assert!(b.app.plan.is_none() && !b.applied());
 
     b.click(&button);
@@ -275,7 +275,7 @@ fn warp_fallback_with_two_clicks() {
     let mut b = Bench::new(SimPhone::woa()).ready();
     b.app.view = View::Epinephrine;
     b.frame(Vec::new());
-    b.click("状態を読む");
+    b.click("状態を取得");
     b.wait("the driver", |b| b.app.driver.is_some());
     b.click("WARP 緊急フォールバック");
     b.click("確認して実行");
@@ -291,7 +291,7 @@ fn download_and_ram_boot() {
     let mut b = Bench::new(SimPhone::woa()).ready();
     b.app.view = View::Uefi;
     b.frame(Vec::new());
-    b.click("ビルドの一覧を取得");
+    b.click("ビルド一覧を取得");
     b.wait("the builds", |b| b.app.builds.is_some());
     assert!(b.shows("main には IRM 修正（0x101 対策）入りのビルドがまだありません"), "{}", b.text());
     b.click("ダウンロード");
@@ -304,7 +304,7 @@ fn download_and_ram_boot() {
     b.sim.set_mode(Some(DeviceMode::Fastboot));
     b.app.select_device(SERIAL);
     b.wait("fastboot", |b| b.app.mode() == Some(DeviceMode::Fastboot));
-    b.click("RAM から起動する計画を見る");
+    b.click("RAM 起動の確認");
     b.click("確認して実行");
     b.wait("the start", |b| b.app.result.is_some());
     assert!(b.shows("RAM から起動しました"), "{}", b.text());
@@ -318,7 +318,7 @@ fn several_phones_are_never_mixed_up() {
     b.sim.set_mode(None);
     b.app.forget_device();
     b.wait("the phone to leave", |b| b.app.probe.devices.is_empty());
-    assert!(b.shows("端末がつながっていません") && b.app.phone.is_none(), "{}", b.text());
+    assert!(b.shows("端末未接続") && b.app.phone.is_none(), "{}", b.text());
 }
 
 #[test]
@@ -336,4 +336,72 @@ fn a_bad_target_is_explained_and_runs_nothing() {
     b.click("診断する");
     assert!(b.app.notice.is_some());
     assert_eq!(b.sim.calls().iter().filter(|c| c.contains("powershell")).count(), before);
+}
+
+#[test]
+fn home_gadget_requires_confirmation_and_does_not_repeat() {
+    let mut b = Bench::new(SimPhone::woa()).ready();
+    assert!(b.shows("端末一覧") && b.shows("再検出") && b.shows("選択中") && b.shows("OFF"));
+    b.size = vec2(1180., 820.);
+    b.click("Recovery で USB Gadget (Mass Storage) を自動有効化");
+    b.wait("gadget preview", |b| b.app.plan.is_some());
+    assert!(b.app.operation.is_none());
+    for _ in 0..5 {
+        b.frame(vec![]);
+    }
+    b.click("キャンセル");
+    b.frame(vec![]);
+    assert!(b.app.plan.is_none());
+    b.click("選択解除");
+    assert!(b.app.device().is_none());
+    b.click("選択");
+    b.wait("reselect", |b| b.app.plan.is_some());
+    for _ in 0..5 {
+        b.frame(vec![]);
+    }
+    b.click("確認して実行");
+    b.wait("enabled", |b| {
+        b.app.phone.as_ref().is_some_and(|i| matches!(i.mass_storage, woa_core::device::MassStorage::On(_)))
+    });
+    assert!(b.app.plan.is_none());
+    b.click("閉じる");
+    b.wait("partial mount", |b| b.shows("WIN / ESP をマウント"));
+    b.click("WIN / ESP をマウント");
+    assert!(b.app.plan.is_some());
+    b.click("確認して実行");
+    b.wait("mounted", |b| b.app.settings.esp_drive == "Y:" && b.app.result.is_some());
+    b.click("閉じる");
+    b.click("マウント解除");
+    b.click("確認して実行");
+    b.wait("unmounted", |b| b.app.settings.win_drive.is_empty() && b.app.settings.esp_drive.is_empty());
+}
+#[test]
+fn letters_require_unique_matching_device() {
+    use woa_core::{
+        plan,
+        winrm::{GadgetDisk, Volumes},
+    };
+    let b = Bench::new(SimPhone::woa()).ready();
+    let pair = &b.app.phone.as_ref().unwrap().gpt;
+    let table = &pair.primary;
+    let disk = GadgetDisk {
+        disk: table.header.disk_guid.clone(),
+        win: table.partition("win").unwrap().unique_guid.clone(),
+        esp: table.partition("esp").unwrap().unique_guid.clone(),
+        letters: [Some('R'), None],
+        free: vec!['Y'],
+    };
+    let mut v = Volumes { gadget_disks: 1, gadget: Some(disk), ..Default::default() };
+    let make = |v: &Volumes, mount| plan::gadget_letters(b.app.device().unwrap(), pair, v, mount);
+    let p = make(&v, true).unwrap();
+    assert_eq!(p.steps.len(), 1);
+    assert!(p.steps[0].title.contains("ESP"));
+    assert_eq!(make(&v, false).unwrap().steps.len(), 1);
+    v.gadget_disks = 2;
+    assert!(make(&v, true).is_err());
+    v.gadget_disks = 1;
+    v.gadget.as_mut().unwrap().free.clear();
+    assert!(make(&v, true).is_err());
+    v.gadget.as_mut().unwrap().win.clear();
+    assert!(make(&v, false).is_err());
 }

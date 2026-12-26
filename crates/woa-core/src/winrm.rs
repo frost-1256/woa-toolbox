@@ -290,8 +290,33 @@ pub struct Volume {
     pub esp: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GadgetDisk {
+    pub disk: String,
+    pub win: String,
+    pub esp: String,
+    pub letters: [Option<char>; 2],
+    pub free: Vec<char>,
+}
+impl GadgetDisk {
+    pub fn matches(&self, pair: &crate::gpt::GptPair) -> bool {
+        let table = &pair.primary;
+        pair.consistent()
+            && self.disk == table.header.disk_guid
+            && self.win != self.esp
+            && [("win", &self.win), ("esp", &self.esp)]
+                .iter()
+                .all(|(name, id)| table.partition(name).is_some_and(|p| p.unique_guid == **id))
+    }
+    pub(crate) fn change(&self, shell: &PowerShell, desired: [Option<char>; 2]) -> Result<()> {
+        let _: bool = shell.run(&WinTarget::Local, Script::Volumes, json!({"expected":self,"desired":desired}))?;
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Volumes {
+    #[serde(default)]
+    pub gadget: Option<GadgetDisk>,
     pub gadget_disks: u32,
     pub esp_without_letter: u32,
     pub volumes: Vec<Volume>,
@@ -304,6 +329,12 @@ impl Volumes {
 
     /// The Windows and ESP drives of the phone, only when there is exactly one candidate each.
     pub fn suggestion(&self) -> (Option<char>, Option<char>) {
+        if self.gadget_disks != 1 {
+            return (None, None);
+        }
+        if let Some(d) = &self.gadget {
+            return (d.letters[0], d.letters[1]);
+        }
         let only = |wanted: fn(&Volume) -> bool| {
             let mut hits = self.volumes.iter().filter(|v| v.gadget && wanted(v));
             hits.next().filter(|_| hits.next().is_none()).map(|v| v.letter)
@@ -406,6 +437,7 @@ mod tests {
         };
         let mut list = Volumes {
             gadget_disks: 1,
+            gadget: None,
             esp_without_letter: 0,
             volumes: vec![
                 volume('R', true, true, false),

@@ -16,7 +16,8 @@ const REDACTED: &str = "<redacted>";
 const MAX_OUTPUT_CHARS: usize = 6_000;
 
 /// A token or password. `Debug` and `Display` never show it.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct Secret(String);
 
 impl Secret {

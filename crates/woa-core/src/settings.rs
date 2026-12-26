@@ -1,4 +1,4 @@
-//! Preferences and the folder that holds the app's data. Tokens are never saved.
+//! Preferences and the folder that holds the app's data. The GitHub token is stored only on explicit request.
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +19,11 @@ pub struct Settings {
     pub win_drive: String,
     pub esp_drive: String,
     pub dark_theme: bool,
+    pub auto_gadget: bool,
+    #[serde(skip_serializing_if = "Secret::is_empty")]
+    pub github_token: Secret,
+    pub backup_dir: String,
+    pub uefi_dir: String,
     pub last_serial: String,
 }
 
@@ -32,6 +37,10 @@ impl Default for Settings {
             win_drive: "R:".into(),
             esp_drive: "Y:".into(),
             dark_theme: true,
+            auto_gadget: false,
+            github_token: Secret::default(),
+            backup_dir: String::new(),
+            uefi_dir: String::new(),
             last_serial: String::new(),
         }
     }
@@ -87,7 +96,16 @@ mod tests {
     fn settings_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Settings::load(dir.path()).unwrap(), Settings::default());
-        let changed = Settings { winrm_computer: "192.0.2.10".into(), dark_theme: false, ..Settings::default() };
+        let changed = Settings {
+            winrm_computer: "192.0.2.10".into(),
+            auto_gadget: true,
+            github_token: Secret::new("test-private"),
+            backup_dir: "backups".into(),
+            uefi_dir: "images".into(),
+            dark_theme: false,
+            ..Settings::default()
+        };
+        assert!(!format!("{changed:?}").contains("test-private"));
         changed.save(dir.path()).unwrap();
         changed.save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()).unwrap(), changed);
@@ -100,6 +118,7 @@ mod tests {
         let path = dir.path().join("settings.json");
         std::fs::write(&path, r#"{"win_drive":"S:","future":1}"#).unwrap();
         let loaded = Settings::load(dir.path()).unwrap();
+        assert!(!loaded.auto_gadget && loaded.github_token.is_empty());
         assert_eq!((loaded.win_drive.as_str(), loaded.esp_drive.as_str()), ("S:", "Y:"));
         std::fs::write(&path, "{").unwrap();
         assert!(Settings::load(dir.path()).is_err());

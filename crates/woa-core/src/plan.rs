@@ -77,6 +77,7 @@ impl Step {
 pub(crate) enum Action {
     Reboot { from: DeviceMode, target: RebootTarget },
     MassStorage,
+    Letters { disk: Box<crate::winrm::GadgetDisk>, desired: [Option<char>; 2] },
     Boot { sha256: String },
     Backup { partitions: Vec<String> },
     RestorePartition { backup: Backup, partition: String },
@@ -224,6 +225,53 @@ pub fn reboot(device: &Device, target: RebootTarget) -> Result<OperationPlan> {
     ))
 }
 
+pub fn gadget_letters(
+    device: &Device,
+    pair: &GptPair,
+    volumes: &crate::winrm::Volumes,
+    mount: bool,
+) -> Result<OperationPlan> {
+    require_mode(device, DeviceMode::Recovery)?;
+    let disk = volumes
+        .gadget
+        .as_ref()
+        .filter(|d| volumes.gadget_disks == 1 && d.matches(pair))
+        .ok_or_else(|| Error::blocked("選択端末と USB ディスクの GPT が一致しません"))?;
+    let mut desired = [None; 2];
+    if mount {
+        let mut free = disk.free.iter().copied().filter(|l| {
+            l.is_ascii_uppercase() && *l != crate::guard::host_system_drive() && !disk.letters.contains(&Some(*l))
+        });
+        for (out, old) in desired.iter_mut().zip(disk.letters) {
+            *out = Some(old.or_else(|| free.next()).ok_or_else(|| Error::blocked("空きドライブ文字がありません"))?);
+        }
+    }
+    if desired == disk.letters || (mount && desired[0] == desired[1]) {
+        return Err(Error::invalid("ドライブ文字の変更対象がありません"));
+    }
+    let mut steps = Vec::new();
+    for (i, name) in ["WIN", "ESP"].iter().enumerate() {
+        if disk.letters[i] != desired[i] {
+            let letter = desired[i].or(disk.letters[i]).unwrap();
+            if !letter.is_ascii_uppercase() || letter == crate::guard::host_system_drive() {
+                return Err(Error::blocked("不正なドライブ文字"));
+            }
+            let verb = if mount { "Add" } else { "Remove" };
+            steps.push(Step::new(format!("{name}  {letter}:"), vec![format!("{verb}-PartitionAccessPath  {letter}:")]));
+        }
+    }
+    Ok(OperationPlan::new(
+        if mount { "WIN / ESP をマウント" } else { "マウント解除" },
+        Risk::Medium,
+        phone_binding(device, Some(pair)),
+        steps,
+        Action::Letters { disk: Box::new(disk.clone()), desired },
+    )
+    .warn(format!(
+        "USB Gadget GPT {} ・ ドライブ文字のみ変更。取り外し前に Windows で安全に取り外してください。",
+        disk.disk
+    )))
+}
 pub fn mass_storage(device: &Device) -> Result<OperationPlan> {
     require_mode(device, DeviceMode::Recovery)?;
     let script = MASS_STORAGE_SCRIPT
@@ -233,7 +281,7 @@ pub fn mass_storage(device: &Device) -> Result<OperationPlan> {
         .collect();
     let serial = &device.serial;
     Ok(OperationPlan::new(
-        "PC に端末のディスクを接続（Mass Storage）",
+        "USB Gadget (Mass Storage) を有効化",
         Risk::Medium,
         phone_binding(device, None),
         vec![
