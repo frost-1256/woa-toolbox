@@ -1,0 +1,339 @@
+//! The whole interface without a window: egui lays the views out, and clicks are sent as events.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2, vec2};
+use woa_core::device::DeviceMode;
+use woa_core::doctor::Status;
+use woa_core::logging::AuditLog;
+use woa_core::settings::Settings;
+use woa_core::sim::{SERIAL, SimPhone};
+
+use crate::state::{App, Core, TargetKind, View};
+use crate::{theme, views};
+
+const WIDE: Vec2 = vec2(1180.0, 4000.0);
+
+struct Bench {
+    ctx: egui::Context,
+    app: App,
+    sim: Arc<SimPhone>,
+    dir: tempfile::TempDir,
+    size: Vec2,
+    time: f64,
+    texts: Vec<(String, Rect)>,
+}
+
+impl Bench {
+    fn new(sim: SimPhone) -> Self {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, true);
+        let dir = tempfile::tempdir().unwrap();
+        let sim = Arc::new(sim);
+        let core = Core::demo(Arc::new(AuditLog::new()), dir.path().to_owned(), sim.clone());
+        let app = App::new(ctx.clone(), core, Settings::default(), true);
+        Self { ctx, app, sim, dir, size: WIDE, time: 0.0, texts: Vec::new() }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        self.time += 0.1;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            events,
+            ..RawInput::default()
+        };
+        self.app.update();
+        let app = &mut self.app;
+        let mut output = self.ctx.run_ui(input, |ui| views::show(app, ui));
+        // There is no screen to draw the font texture on.
+        output.textures_delta.clear();
+        self.texts.clear();
+        for shape in output.shapes {
+            collect(&shape.shape, shape.clip_rect, &mut self.texts);
+        }
+        // egui paints this over widgets that share an id: clicks would go to the wrong one.
+        assert!(!self.shows("use of widget ID"), "{:?}:\n{}", self.app.view, self.text());
+    }
+
+    /// Runs frames until `done`, while background threads work.
+    fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let started = Instant::now();
+        loop {
+            self.frame(Vec::new());
+            if done(self) {
+                // Once more, so that the picture shows the new state.
+                self.frame(Vec::new());
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "timed out: {what}\n{}", self.text());
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    fn text(&self) -> String {
+        self.texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        self.texts.iter().any(|(t, _)| t.contains(text))
+    }
+
+    /// Presses the mouse on a text. The last match is the topmost one: dialogs are drawn last.
+    fn click(&mut self, text: &str) {
+        // The layout of a new view settles in its second frame.
+        self.frame(Vec::new());
+        let at = self
+            .texts
+            .iter()
+            .rfind(|(t, _)| t == text)
+            .unwrap_or_else(|| panic!("no text {text:?} in\n{}", self.text()))
+            .1
+            .center();
+        self.frame(vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            self.frame(vec![Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            }]);
+        }
+        self.frame(Vec::new());
+    }
+
+    fn ready(mut self) -> Self {
+        self.wait("the phone", |b| b.app.phone.is_some());
+        self
+    }
+
+    fn diagnose(&mut self) {
+        self.app.view = View::Doctor;
+        self.frame(Vec::new());
+        self.click("診断する");
+        self.wait("the doctor", |b| b.app.doctor.is_some());
+    }
+
+    fn applied(&self) -> bool {
+        self.sim.calls().iter().any(|c| c.contains("apply.ps1"))
+    }
+
+    fn wrote(&self) -> bool {
+        self.sim.calls().iter().any(|c| c.contains("of=/dev/block"))
+    }
+}
+
+fn collect(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+    match shape {
+        Shape::Text(text) => {
+            let rect = text.galley.rect.translate(text.pos.to_vec2());
+            if clip.intersects(rect) {
+                out.push((text.galley.text().to_owned(), rect));
+            }
+        }
+        Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, clip, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn every_view_works_before_and_after_data_arrives() {
+    for sim in [SimPhone::woa().with_typical_problems(), SimPhone::stock(), SimPhone::woa().online()] {
+        let mut b = Bench::new(sim);
+        for loaded in [false, true] {
+            if loaded {
+                b.wait("the phone", |b| b.app.phone.is_some());
+                b.app.run_doctor();
+                b.app.read_driver();
+                b.app.load_builds();
+                b.app.find_volumes();
+                b.wait("everything", |b| {
+                    b.app.doctor.is_some()
+                        && b.app.driver.is_some()
+                        && b.app.builds.is_some()
+                        && b.app.volumes.is_some()
+                });
+            }
+            for size in [WIDE, vec2(1000.0, 700.0), vec2(420.0, 480.0)] {
+                b.size = size;
+                for view in View::ALL {
+                    b.app.view = view;
+                    b.frame(Vec::new());
+                    b.frame(Vec::new());
+                    assert!(b.shows(view.label()), "{view:?} at {size}");
+                }
+            }
+        }
+        assert!(b.app.notice.is_none());
+    }
+}
+
+/// Text that runs out of the window cannot be read.
+#[test]
+fn nothing_leaves_the_window_on_a_phone_screen() {
+    let mut b = Bench::new(SimPhone::woa().with_typical_problems()).ready();
+    b.app.run_doctor();
+    b.app.read_driver();
+    b.app.load_builds();
+    b.wait("everything", |b| b.app.doctor.is_some() && b.app.driver.is_some() && b.app.builds.is_some());
+    for width in [420.0, 480.0, 800.0, 1180.0] {
+        b.size = vec2(width, 6000.0);
+        for view in View::ALL {
+            b.app.view = view;
+            b.frame(Vec::new());
+            b.frame(Vec::new());
+            for (text, rect) in &b.texts {
+                assert!(rect.right() <= width + 1.0, "{view:?} at {width}: {text:?} ends at {}", rect.right());
+            }
+        }
+    }
+}
+
+#[test]
+fn navigation_by_mouse() {
+    let mut b = Bench::new(SimPhone::woa()).ready();
+    for view in View::ALL {
+        b.click(view.label());
+        assert_eq!(b.app.view, view);
+    }
+}
+
+#[test]
+fn a_repair_needs_preview_and_confirmation() {
+    let mut b = Bench::new(SimPhone::woa().with_typical_problems()).ready();
+    b.diagnose();
+    let failed = b.app.doctor.as_ref().unwrap().report.count(Status::Fail);
+    assert!(failed >= 5);
+    let count = b.app.selected.len();
+    let button = format!("選んだ {count} 項目の修復計画を見る");
+    b.click(&button);
+    assert!(b.app.plan.is_some() && b.shows("numproc") && b.shows("リスク 中"), "{}", b.text());
+    assert!(!b.applied(), "the preview changes nothing");
+
+    b.click("やめる");
+    assert!(b.app.plan.is_none() && !b.applied());
+
+    b.click(&button);
+    b.click("確認して実行");
+    b.wait("the repair", |b| b.app.result.is_some());
+    assert!(b.applied() && b.shows("完了"), "{}", b.text());
+    b.click("閉じる");
+    // The diagnosis runs again by itself. Only the keys that need a saved configuration are left.
+    b.wait("the second diagnosis", |b| {
+        b.app.doctor.as_ref().is_some_and(|d| d.report.count(Status::Fail) + d.report.count(Status::Warn) == 1)
+    });
+    assert!(b.shows("構成バックアップの pilc_qcom06e0.reg が必要です"), "{}", b.text());
+}
+
+#[test]
+fn a_high_risk_plan_starts_only_after_typing() {
+    let stock = Bench::new(SimPhone::stock()).ready();
+    let mut b = Bench::new(SimPhone::woa()).ready();
+    // A backup from the time before Windows.
+    let device = stock.app.device().unwrap().clone();
+    let plan = woa_core::plan::partition_backup(&device, &stock.app.phone.as_ref().unwrap().gpt, &[]).unwrap();
+    woa_core::execute::Executor::new(stock.sim.clone(), Arc::new(AuditLog::new()), b.dir.path())
+        .run(plan.confirm("").unwrap(), &mut |_| {})
+        .unwrap();
+    b.app.reload_backups();
+    b.app.view = View::Partitions;
+    b.frame(Vec::new());
+    b.click("GPT を書き戻す");
+    assert!(b.shows("実行するには「GPT」と入力してください") && b.shows("リスク 高"), "{}", b.text());
+    b.click("確認して実行");
+    assert!(b.app.plan.is_some() && b.app.operation.is_none(), "the button is off");
+    b.app.typed = "gpt".into();
+    b.frame(Vec::new());
+    b.click("確認して実行");
+    assert!(b.app.plan.is_some() && !b.wrote());
+    b.app.typed = "GPT".into();
+    b.frame(Vec::new());
+    b.click("確認して実行");
+    b.wait("the restore", |b| b.app.result.is_some());
+    assert!(b.wrote() && b.shows("完了"), "{}", b.text());
+    b.click("閉じる");
+    b.wait("the new table", |b| {
+        b.app.phone.as_ref().is_some_and(|p| p.gpt.primary.layout() == woa_core::gpt::Layout::Stock)
+    });
+}
+
+#[test]
+fn a_failed_operation_says_so() {
+    let mut b = Bench::new(SimPhone::woa()).ready();
+    b.app.view = View::Partitions;
+    b.frame(Vec::new());
+    b.click("GPT だけを保存");
+    b.sim.set_mode(Some(DeviceMode::Android));
+    b.click("確認して実行");
+    b.wait("the failure", |b| b.app.result.is_some());
+    assert!(b.shows("失敗") && b.shows("計画を作り直してください"), "{}", b.text());
+}
+
+#[test]
+fn warp_fallback_with_two_clicks() {
+    let mut b = Bench::new(SimPhone::woa()).ready();
+    b.app.view = View::Epinephrine;
+    b.frame(Vec::new());
+    b.click("状態を読む");
+    b.wait("the driver", |b| b.app.driver.is_some());
+    b.click("WARP 緊急フォールバック");
+    b.click("確認して実行");
+    b.wait("the change", |b| b.app.result.is_some());
+    b.click("閉じる");
+    b.wait("the new state", |b| b.app.driver.as_ref().is_some_and(|d| d.state.warp_only));
+    assert_eq!(b.app.apps_text, "*", "the old list is offered again");
+    assert!(b.shows("WARP（CPU 描画）で動く設定です"));
+}
+
+#[test]
+fn download_and_ram_boot() {
+    let mut b = Bench::new(SimPhone::woa()).ready();
+    b.app.view = View::Uefi;
+    b.frame(Vec::new());
+    b.click("ビルドの一覧を取得");
+    b.wait("the builds", |b| b.app.builds.is_some());
+    assert!(b.shows("main には IRM 修正（0x101 対策）入りのビルドがまだありません"), "{}", b.text());
+    b.click("ダウンロード");
+    assert!(b.app.images.is_empty(), "no download without a token");
+    b.app.token = "token-for-test".into();
+    let build = b.app.builds.as_ref().unwrap().recommended().unwrap().clone();
+    b.app.download(build);
+    b.wait("the image", |b| !b.app.images.is_empty());
+    assert!(b.app.images[0].has_irm_fix());
+    b.sim.set_mode(Some(DeviceMode::Fastboot));
+    b.app.select_device(SERIAL);
+    b.wait("fastboot", |b| b.app.mode() == Some(DeviceMode::Fastboot));
+    b.click("RAM から起動する計画を見る");
+    b.click("確認して実行");
+    b.wait("the start", |b| b.app.result.is_some());
+    assert!(b.shows("RAM から起動しました"), "{}", b.text());
+    let log = b.app.core.log.export(&[]);
+    assert!(!log.contains("token-for-test"));
+}
+
+#[test]
+fn several_phones_are_never_mixed_up() {
+    let mut b = Bench::new(SimPhone::woa()).ready();
+    b.sim.set_mode(None);
+    b.app.forget_device();
+    b.wait("the phone to leave", |b| b.app.probe.devices.is_empty());
+    assert!(b.shows("端末がつながっていません") && b.app.phone.is_none(), "{}", b.text());
+}
+
+#[test]
+fn a_bad_target_is_explained_and_runs_nothing() {
+    let mut b = Bench::new(SimPhone::woa()).ready();
+    let before = b.sim.calls().iter().filter(|c| c.contains("powershell")).count();
+    b.app.settings.win_drive = format!("{}:", woa_core::guard::host_system_drive());
+    b.app.view = View::Doctor;
+    b.frame(Vec::new());
+    b.click("診断する");
+    assert!(b.shows("この PC のシステムドライブです"), "{}", b.text());
+    b.click("閉じる");
+    b.app.target_kind = TargetKind::WinRm;
+    b.frame(Vec::new());
+    b.click("診断する");
+    assert!(b.app.notice.is_some());
+    assert_eq!(b.sim.calls().iter().filter(|c| c.contains("powershell")).count(), before);
+}

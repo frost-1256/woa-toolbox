@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/woa-core", "crates/woa-gui", "crates/woa-mcp"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+repository = "https://github.com/frost-1256/woa-toolbox"
+publish = false
+
+[workspace.dependencies]
+woa-core = { path = "crates/woa-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+crc32fast = "1.5"
+tempfile = "3"
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

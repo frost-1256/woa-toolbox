@@ -1,0 +1,424 @@
+use serde_json::{Value, json};
+
+use super::*;
+
+fn offline() -> WinTarget {
+    WinTarget::Offline { win: 'R', esp: Some('Y') }
+}
+
+fn report_of(facts: &Value) -> (Snapshot, Report) {
+    let facts: Snapshot = serde_json::from_value(facts.clone()).unwrap();
+    let target = if facts.offline { offline() } else { WinTarget::Local };
+    let report = evaluate(&facts, &target);
+    (facts, report)
+}
+
+/// Changes a healthy phone and returns the check with this id.
+fn broken(is_offline: bool, id: &str, change: impl FnOnce(&mut Value)) -> (Snapshot, Report, Check) {
+    let mut facts = healthy_example(is_offline);
+    change(&mut facts);
+    let (facts, report) = report_of(&facts);
+    let check = report.check(id).unwrap_or_else(|| panic!("no check {id}")).clone();
+    (facts, report, check)
+}
+
+fn ops_for(facts: &Snapshot, report: &Report, id: &str) -> Vec<String> {
+    repair_ops(facts, report, &[id.to_owned()], None).unwrap().iter().map(SystemOp::describe).collect()
+}
+
+#[test]
+fn healthy_phone_passes_online_and_offline() {
+    for is_offline in [true, false] {
+        let (_, report) = report_of(&healthy_example(is_offline));
+        let bad: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|c| matches!(c.status, Status::Warn | Status::Fail))
+            .map(|c| format!("{}: {}", c.id, c.detail))
+            .collect();
+        assert!(bad.is_empty(), "{bad:?}");
+        assert!(report.recommended().is_empty());
+        // The 22 checks of spacewar-doctor.ps1 and seven more.
+        assert_eq!(report.checks.len(), 29);
+    }
+}
+
+#[test]
+fn every_kit_check_is_present_and_ids_are_unique() {
+    let (_, report) = report_of(&healthy_example(false));
+    let kit = [
+        "bcd_testsigning",
+        "bcd_debug",
+        "bcd_numproc",
+        "disable_QCOM0A1B",
+        "disable_QCOM0A1C",
+        "disable_QCOM0A1E",
+        "disable_QCOM0AB0",
+        "disable_QCOM0A36",
+        "service_qci2c",
+        "service_cnghwassist",
+        "service_QcTrEE",
+        "qctree_parameters",
+        "wifi_pilc",
+        "wifi_wpss",
+        "wlan_fw_version",
+        "sleep_study",
+        "cpu_cores",
+        "epinephrine",
+        "touch",
+        "tscp",
+        "bluetooth",
+        "wifi",
+    ];
+    assert_eq!(kit.len(), 22);
+    for id in kit {
+        assert!(report.check(id).is_some_and(|c| c.status == Status::Pass), "{id}");
+    }
+    let mut ids: Vec<_> = report.checks.iter().map(|c| &c.id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), report.checks.len());
+}
+
+#[test]
+fn testsigning_must_be_yes() {
+    for text in ["testsigning             No\n", "description  testsigning Yes\n"] {
+        let (facts, report, check) = broken(true, "bcd_testsigning", |f| f["bcd"]["text"] = json!(text));
+        assert_eq!(check.status, Status::Fail);
+        assert_eq!(ops_for(&facts, &report, "bcd_testsigning"), ["bcdedit /set testsigning on"]);
+    }
+}
+
+#[test]
+fn numproc_limit_is_reported_and_removed() {
+    let (facts, report, check) = broken(true, "bcd_numproc", |f| {
+        f["bcd"]["text"] = json!("testsigning Yes\nnointegritychecks Yes\nnumproc                 4\n");
+    });
+    assert_eq!(check.status, Status::Warn);
+    assert!(check.detail.contains("numproc=4") && check.detail.contains("0x101"));
+    assert_eq!(ops_for(&facts, &report, "bcd_numproc"), ["bcdedit /deletevalue numproc"]);
+}
+
+#[test]
+fn debug_integrity_and_toxic_boot_values() {
+    let text = "testsigning Yes\ndebug Yes\nisolatedcontext Yes\nflightsigning Yes\n";
+    let (facts, report, toxic) = broken(true, "bcd_toxic", |f| f["bcd"]["text"] = json!(text));
+    assert_eq!(toxic.status, Status::Fail);
+    assert_eq!(
+        ops_for(&facts, &report, "bcd_toxic"),
+        ["bcdedit /deletevalue isolatedcontext", "bcdedit /deletevalue flightsigning"]
+    );
+    assert_eq!(report.check("bcd_debug").unwrap().status, Status::Warn);
+    assert_eq!(ops_for(&facts, &report, "bcd_debug"), ["bcdedit /set debug off"]);
+    assert_eq!(ops_for(&facts, &report, "bcd_nointegritychecks"), ["bcdedit /set nointegritychecks on"]);
+}
+
+#[test]
+fn without_an_esp_the_boot_configuration_is_skipped() {
+    let (_, report, check) = broken(true, "bcd_testsigning", |f| {
+        f["bcd"] = json!({ "available": false, "text": "", "error": "no_esp" });
+    });
+    assert_eq!(check.status, Status::Skip);
+    let (.., check) = broken(false, "bcd_testsigning", |f| {
+        f["bcd"] = json!({ "available": false, "text": "", "error": "not_admin" });
+    });
+    assert!(check.status == Status::Skip && check.detail.contains("管理者"));
+    assert!(report.checks.iter().filter(|c| c.group == Group::Boot).all(|c| c.repair.is_none()));
+    let (.., check) = broken(true, "bcd_testsigning", |f| {
+        f["bcd"] = json!({ "available": false, "text": "", "error": "store could not be opened" });
+    });
+    assert_eq!(check.status, Status::Fail);
+}
+
+#[test]
+fn enabled_subsystems_are_switched_off_and_other_flags_kept() {
+    for (index, id) in ["QCOM0A1B", "QCOM0A1C", "QCOM0A1E", "QCOM0AB0", "QCOM0A36"].into_iter().enumerate() {
+        let check_id = format!("disable_{id}");
+        let (facts, report, check) = broken(true, &check_id, |f| {
+            f["devices"][index]["instances"][0]["config_flags"] = json!(0x40);
+        });
+        assert_eq!(check.status, Status::Fail, "{id}");
+        let ops = ops_for(&facts, &report, &check_id);
+        assert!(
+            ops[0].contains("ConfigFlags = dword:00000041") && ops[0].contains(id.trim_start_matches("QCOM")),
+            "{ops:?}"
+        );
+        assert!(ops[0].starts_with("SYSTEM\\ControlSet001\\Enum\\ACPI\\"), "{ops:?}");
+        // A missing value means that the device is on.
+        let (.., check) =
+            broken(true, &check_id, |f| f["devices"][index]["instances"][0]["config_flags"] = Value::Null);
+        assert_eq!(check.status, Status::Fail);
+    }
+}
+
+#[test]
+fn absent_subsystem_keys_are_made_only_offline() {
+    let remove = |f: &mut Value| f["devices"][0] = json!({ "id": "QCOM0A1B", "present": false, "instances": [] });
+    let (facts, report, check) = broken(true, "disable_QCOM0A1B", remove);
+    assert_eq!(check.status, Status::Warn);
+    assert_eq!(
+        ops_for(&facts, &report, "disable_QCOM0A1B"),
+        [
+            "SYSTEM\\ControlSet001\\Enum\\ACPI\\QCOM0A1B\\2&daba3ff&0  ConfigFlags = dword:00000001（キーが無ければ作成）"
+        ]
+    );
+    let (.., check) = broken(false, "disable_QCOM0A1B", remove);
+    assert_eq!(check.status, Status::Warn);
+    assert!(check.repair.is_none(), "PnP owns the key on a running system");
+}
+
+#[test]
+fn service_start_types() {
+    for (name, wrong, wanted) in [("qci2c", 0, 4), ("cnghwassist", 0, 4), ("QcTrEE", 0, 3)] {
+        let id = format!("service_{name}");
+        let (facts, report, check) = broken(true, &id, |f| f["services"][name] = json!(wrong));
+        assert_eq!(check.status, Status::Fail);
+        assert_eq!(
+            ops_for(&facts, &report, &id),
+            [format!("SYSTEM\\ControlSet001\\Services\\{name}  Start = dword:{wanted:08x}")]
+        );
+        let (.., check) = broken(true, &id, |f| f["services"][name] = Value::Null);
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.repair.is_none());
+    }
+}
+
+#[test]
+fn qctree_parameters_go_back_to_the_verified_values() {
+    let extra = "{00000000-0000-0000-0000-000000000001}";
+    let (facts, report, check) = broken(true, "qctree_parameters", |f| {
+        f["qctree"]["fs_listener"] = json!(1);
+        f["qctree"]["secure_services"][0]["enabled"] = json!(0);
+        f["qctree"]["secure_services"][3]["enabled"] = json!(1);
+    });
+    assert_eq!(check.status, Status::Fail);
+    assert!(check.detail.contains("FSListener=1"), "{}", check.detail);
+    let ops = ops_for(&facts, &report, "qctree_parameters").join("\n");
+    assert!(ops.contains("FSListener = dword:00000000") && ops.contains("QseeLogBuffer = dword:00000000"));
+    assert!(ops.contains(&format!("{}  Enabled = dword:00000001", SECURE_SERVICES[0])), "{ops}");
+    assert!(ops.contains(&format!("{extra}  Enabled = dword:00000000")), "{ops}");
+
+    let (.., check) = broken(true, "qctree_parameters", |f| f["qctree"] = json!({ "exists": false }));
+    assert_eq!(check.status, Status::Fail);
+    assert_eq!(check.repair.unwrap().needs_backup, Some("qctree_params.reg"));
+}
+
+fn sample_backup() -> ConfigBackup {
+    let reg = |key: &str| {
+        format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n[{PORTABLE_ROOT}\\{key}]\r\n\"A\"=dword:00000001\r\n\r\n\
+             [{PORTABLE_ROOT}\\{key}\\2&daba3ff&0\\Device Parameters\\IMEM]\r\n\"B\"=hex:01,\\\r\n  02\r\n"
+        )
+    };
+    ConfigBackup {
+        dir: PathBuf::new(),
+        files: ConfigFile::ALL.iter().map(|f| (f.name.to_owned(), reg(f.key))).collect(),
+    }
+}
+
+#[test]
+fn wifi_keys_come_back_from_the_saved_configuration() {
+    for (index, id, file) in [
+        (0, "wifi_pilc", "pilc_qcom06e0.reg"),
+        (1, "wifi_wpss", "wpss_qcom0ae2.reg"),
+        (2, "wifi_ssdd", "ssdd_qcom0a20.reg"),
+    ] {
+        let (facts, report, check) = broken(true, id, |f| f["subsystems"][index]["instance"] = Value::Null);
+        assert_eq!(check.status, Status::Fail, "{id}");
+        let without = repair_ops(&facts, &report, &[id.to_owned()], None).unwrap_err();
+        assert!(without.to_string().contains(file), "{without}");
+        let ops = repair_ops(&facts, &report, &[id.to_owned()], Some(&sample_backup())).unwrap();
+        let [SystemOp::Import { file: name, text }] = ops.as_slice() else { panic!("{ops:?}") };
+        assert_eq!(name, file);
+        assert!(text.contains("[HKEY_LOCAL_MACHINE\\WOA_TB_SYS\\ControlSet001\\Enum\\ACPI\\"), "{text}");
+        assert!(!text.contains("CurrentControlSet"), "{text}");
+
+        let (.., check) = broken(true, id, |f| f["subsystems"][index]["missing"] = json!(["PDInfo"]));
+        let expected = if id == "wifi_ssdd" { Status::Warn } else { Status::Fail };
+        assert_eq!(check.status, expected, "{id}");
+        assert!(check.detail.contains("PDInfo"));
+    }
+}
+
+#[test]
+fn imports_run_before_enforced_values() {
+    let mut facts = healthy_example(true);
+    facts["subsystems"][0]["instance"] = Value::Null;
+    facts["services"]["qci2c"] = json!(0);
+    facts["qctree"] = json!({ "exists": false });
+    let (facts, report) = report_of(&facts);
+    let ids = ["service_qci2c", "qctree_parameters", "wifi_pilc"].map(str::to_owned);
+    let ops = repair_ops(&facts, &report, &ids, Some(&sample_backup())).unwrap();
+    let last_import = ops.iter().rposition(|o| matches!(o, SystemOp::Import { .. })).unwrap();
+    let first_value = ops.iter().position(|o| matches!(o, SystemOp::Dword { .. })).unwrap();
+    assert_eq!(last_import, 1);
+    assert!(last_import < first_value);
+}
+
+#[test]
+fn saved_files_cannot_reach_other_keys() {
+    let facts: Snapshot = serde_json::from_value(healthy_example(false)).unwrap();
+    let file = |key: &str| format!("Windows Registry Editor Version 5.00\r\n\r\n[{key}]\r\n\"A\"=\"B\"\r\n");
+    let good = format!("{PORTABLE_ROOT}\\Enum\\ACPI\\QCOM06E0\\x");
+    assert!(map_reg_file("pilc_qcom06e0.reg", &file(&good), &facts).unwrap().contains(&good));
+    for key in [
+        format!("-{good}"),
+        format!("{PORTABLE_ROOT}\\Enum\\ACPI\\QCOM06E01"),
+        format!("{PORTABLE_ROOT}\\Enum\\ACPI"),
+        format!("{PORTABLE_ROOT}\\Services\\QcTrEE"),
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run".to_owned(),
+        "HKEY_CURRENT_USER".to_owned(),
+        "あ".to_owned(),
+    ] {
+        let result = map_reg_file("pilc_qcom06e0.reg", &file(&key), &facts);
+        assert!(matches!(result, Err(Error::Blocked(_))), "{key}");
+    }
+    assert!(map_reg_file("evil.reg", &file(&good), &facts).is_err());
+    assert!(map_reg_file("pilc_qcom06e0.reg", "REGEDIT4\r\n", &facts).is_err());
+    assert!(map_reg_file("pilc_qcom06e0.reg", "Windows Registry Editor Version 5.00\r\n", &facts).is_err());
+}
+
+#[test]
+fn wlan_firmware_version_and_debug_log() {
+    let (facts, report, check) = broken(true, "wlan_fw_version", |f| f["wlan"][0]["fw_version"] = json!("00512"));
+    assert_eq!(check.status, Status::Fail);
+    assert!(check.detail.contains("00512"));
+    assert!(ops_for(&facts, &report, "wlan_fw_version")[0].ends_with("\\0010  fwVersion = \"00816\""));
+
+    let (facts, report, check) = broken(true, "wlan_debug_log", |f| f["wlan"][0]["debug_log"] = json!(1));
+    assert_eq!(check.status, Status::Warn);
+    assert!(ops_for(&facts, &report, "wlan_debug_log")[0].ends_with("GlobalDebugLogOutput = dword:00000000"));
+
+    let (.., check) = broken(true, "wlan_fw_version", |f| f["wlan"] = json!([]));
+    assert_eq!(check.status, Status::Warn);
+}
+
+#[test]
+fn sleep_study_must_be_off() {
+    for value in [Value::Null, json!(0)] {
+        let (facts, report, check) = broken(true, "sleep_study", |f| f["sleep_study_disabled"] = value);
+        assert_eq!(check.status, Status::Fail);
+        assert_eq!(
+            ops_for(&facts, &report, "sleep_study"),
+            ["SYSTEM\\ControlSet001\\Control\\Power  SleepStudyDisabled = dword:00000001"]
+        );
+    }
+}
+
+#[test]
+fn password_time_is_found_in_the_flat_and_the_nested_hive() {
+    for base in ["Domains\\Account\\Users", "SAM\\Domains\\Account\\Users"] {
+        let (facts, report, check) = broken(true, "sam_pwd_last_set", |f| {
+            f["sam"]["bases"] = json!([{ "path": base, "users": [
+                { "rid": "000001F4", "pwd_last_set": "0000000000000000" },
+                { "rid": "000003E8", "pwd_last_set": "0000000000000000" },
+                { "rid": "000003E9", "pwd_last_set": "00c0d5a1b273dc01" },
+                { "rid": "000003EA", "pwd_last_set": null },
+            ]}]);
+        });
+        assert_eq!(check.status, Status::Fail, "{base}");
+        // Built-in accounts below RID 1000 stay as they are.
+        assert_eq!(
+            repair_ops(&facts, &report, &["sam_pwd_last_set".into()], None).unwrap(),
+            [SystemOp::SamTime { path: format!("{base}\\000003E8") }]
+        );
+    }
+    let (.., check) = broken(true, "sam_pwd_last_set", |f| {
+        // Only built-in accounts in the first form: the second one decides.
+        f["sam"]["bases"] = json!([
+            { "path": "Domains\\Account\\Users", "users": [{ "rid": "000001F4", "pwd_last_set": "00" }] },
+            { "path": "SAM\\Domains\\Account\\Users", "users": [{ "rid": "000003E9", "pwd_last_set": "0000000000000000" }] },
+        ]);
+    });
+    assert_eq!(check.status, Status::Fail);
+    let (.., check) = broken(true, "sam_pwd_last_set", |f| f["sam"] = json!({ "error": "denied", "bases": [] }));
+    assert_eq!(check.status, Status::Warn);
+    let (_, online) = report_of(&healthy_example(false));
+    assert_eq!(online.check("sam_pwd_last_set").unwrap().status, Status::Skip);
+}
+
+#[test]
+fn sysprep_and_oobe_states() {
+    let (facts, report, check) = broken(true, "sysprep_state", |f| f["setup"]["generalization_state"] = json!(6));
+    assert_eq!(check.status, Status::Fail);
+    assert_eq!(
+        ops_for(&facts, &report, "sysprep_state"),
+        [
+            "SYSTEM\\Setup\\Status\\SysprepStatus  GeneralizationState = dword:00000007",
+            "SYSTEM\\Setup\\Status\\SysprepStatus  CleanupState = dword:00000002"
+        ]
+    );
+    let (facts, report, check) = broken(true, "oobe_completion", |f| {
+        f["setup"]["in_progress"] = json!(1);
+        f["setup"]["child_setup_exe"] = json!(1);
+    });
+    assert_eq!(check.status, Status::Fail);
+    assert!(!report.recommended().contains(&"oobe_completion".to_owned()), "a new installation needs its setup");
+    let ops = ops_for(&facts, &report, "oobe_completion").join("\n");
+    for wanted in
+        ["setup.exe = dword:00000003", "SystemSetupInProgress = dword:00000000", "SetupType", "CmdLine = \"\""]
+    {
+        assert!(ops.contains(wanted), "{wanted}: {ops}");
+    }
+}
+
+#[test]
+fn online_hardware_states() {
+    let (.., check) = broken(false, "cpu_cores", |f| f["online"]["cpus"] = json!(4));
+    assert_eq!(check.status, Status::Warn);
+    for (index, id) in ["epinephrine", "touch", "tscp", "bluetooth", "wifi"].into_iter().enumerate() {
+        let (.., check) = broken(false, id, |f| {
+            f["online"]["pnp"][index]["status"] = json!("Error");
+            f["online"]["pnp"][index]["problem"] = json!("CM_PROB_FAILED_ADD");
+        });
+        assert_eq!(check.status, Status::Fail, "{id}");
+        assert!(check.detail.contains("CM_PROB_FAILED_ADD"));
+        let (.., check) = broken(false, id, |f| f["online"]["pnp"][index]["id"] = Value::Null);
+        assert_eq!(check.status, if index == 0 { Status::Warn } else { Status::Fail }, "{id}");
+    }
+    let (.., check) = broken(false, "epinephrine", |f| f["online"]["pnp"][0]["version"] = json!("21.0.0.1"));
+    assert_eq!(check.status, Status::Fail);
+    assert!(check.detail.contains("20.x"));
+}
+
+#[test]
+fn nothing_is_changed_on_a_windows_that_is_not_the_phone() {
+    let (facts, report, _) = broken(false, "sleep_study", |f| {
+        f["spacewar"] = json!(false);
+        f["sleep_study_disabled"] = json!(0);
+    });
+    let result = repair_ops(&facts, &report, &["sleep_study".into()], None);
+    assert!(matches!(result, Err(Error::Blocked(_))));
+    assert!(matches!(sample_backup().restore_ops(&facts), Err(Error::Blocked(_))));
+}
+
+#[test]
+fn unknown_or_healthy_items_cannot_be_repaired() {
+    let (facts, report) = report_of(&healthy_example(true));
+    for id in ["sleep_study", "no_such_check"] {
+        assert!(repair_ops(&facts, &report, &[id.into()], None).is_err(), "{id}");
+    }
+}
+
+#[test]
+fn saved_configuration_loads_in_both_encodings() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(ConfigBackup::load(dir.path()).is_err());
+    let sample = sample_backup();
+    std::fs::write(dir.path().join("pilc_qcom06e0.reg"), encode_utf16(&sample.files["pilc_qcom06e0.reg"])).unwrap();
+    std::fs::write(dir.path().join("wpss_qcom0ae2.reg"), &sample.files["wpss_qcom0ae2.reg"]).unwrap();
+    std::fs::write(dir.path().join("evil.reg"), "x").unwrap();
+    let loaded = ConfigBackup::load(dir.path()).unwrap();
+    assert_eq!(loaded.files.len(), 2);
+    assert_eq!(loaded.files["pilc_qcom06e0.reg"], sample.files["pilc_qcom06e0.reg"]);
+    let facts: Snapshot = serde_json::from_value(healthy_example(true)).unwrap();
+    assert_eq!(loaded.restore_ops(&facts).unwrap().len(), 2);
+}
+
+#[test]
+fn control_set_names_from_the_script_are_checked() {
+    assert!(is_control_set("ControlSet001") && is_control_set("CurrentControlSet"));
+    for bad in ["", "ControlSet1", "ControlSet001\\..", "SYSTEM", "ControlSetABC"] {
+        assert!(!is_control_set(bad), "{bad}");
+    }
+}

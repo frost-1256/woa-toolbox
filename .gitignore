@@ -1,5 +1,2 @@
-.dart_tool/
-build/
-.packages
-*.iml
-.idea/
+/target/
+*.partial

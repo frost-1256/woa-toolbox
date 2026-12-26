@@ -1,0 +1,23 @@
+[package]
+name = "woa-mcp"
+description = "WoA Toolbox MCP server (stdio, read-only and plan-only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "woa-toolbox-mcp"
+path = "src/main.rs"
+
+[dependencies]
+woa-core.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
