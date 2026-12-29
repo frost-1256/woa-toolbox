@@ -152,6 +152,31 @@ fn doctor_and_repair_plan() {
 }
 
 #[test]
+fn absent_qci2c_is_healthy_in_mcp_doctor_and_repair_plan() {
+    let b = bench(SimPhone::woa());
+    let offline = json!({ "mode": "offline", "win_drive": "R:", "esp_drive": "Y:" });
+
+    b.sim.edit(|doctor, _| doctor["services"]["qci2c"] = Value::Null);
+    let report = b.tool("run_doctor", offline.clone()).unwrap();
+    assert_eq!((&report["summary"]["fail"], &report["summary"]["warn"]), (&json!(0), &json!(0)));
+    let qci2c = report["checks"].as_array().unwrap().iter().find(|c| c["id"] == "service_qci2c").unwrap();
+    assert_eq!(qci2c["status"], "PASS");
+    assert!(qci2c["repair"].is_null());
+    assert!(b.tool("plan_repair", offline.clone()).unwrap()["message"].is_string());
+    let mut only_qci2c = offline.clone();
+    only_qci2c["checks"] = json!(["service_qci2c"]);
+    assert!(b.tool("plan_repair", only_qci2c.clone()).is_err());
+
+    b.sim.edit(|doctor, _| doctor["services"]["qci2c"] = json!(3));
+    let report = b.tool("run_doctor", offline.clone()).unwrap();
+    let qci2c = report["checks"].as_array().unwrap().iter().find(|c| c["id"] == "service_qci2c").unwrap();
+    assert_eq!(qci2c["status"], "FAIL");
+    let plan = b.tool("plan_repair", only_qci2c).unwrap();
+    assert_eq!(plan["checks"], json!(["service_qci2c"]));
+    assert!(plan["steps"][1]["commands"].to_string().contains("Start = dword:00000004"));
+}
+
+#[test]
 fn the_boot_configuration_is_only_read_from_a_named_esp() {
     let b = bench(SimPhone::woa());
     let report = b.tool("run_doctor", json!({ "mode": "offline", "win_drive": "R:" })).unwrap();

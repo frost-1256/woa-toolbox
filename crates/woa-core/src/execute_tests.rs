@@ -189,6 +189,40 @@ fn repairs_stop_when_windows_changed_after_the_plan() {
 }
 
 #[test]
+fn absent_qci2c_passes_and_active_qci2c_repairs_to_four() {
+    // Absent qci2c (OSS QUPv3): passes cleanly and repairing other items never creates qci2c.
+    let bench = Bench::new(SimPhone::woa());
+    bench.sim.edit(|doctor, _| {
+        doctor["services"]["qci2c"] = serde_json::Value::Null;
+        doctor["sleep_study_disabled"] = serde_json::Value::Null;
+    });
+    let (facts, report) = bench.diagnose(&offline());
+    assert_eq!(report.check("service_qci2c").unwrap().status, Status::Pass);
+    assert_eq!(report.recommended(), ["sleep_study"]);
+    let plan = plan::repair(&offline(), &facts, &report, &report.recommended(), None).unwrap();
+    bench.run(plan).unwrap();
+    let (after_facts, after_report) = bench.diagnose(&offline());
+    assert_eq!((after_report.count(Status::Fail), after_report.count(Status::Warn)), (0, 0));
+    assert_eq!(after_facts.services.get("qci2c"), Some(&None));
+
+    // Active qci2c (Start=3) fails and repairs to Start=4; removing qci2c before execution aborts as Stale.
+    bench.sim.edit(|doctor, _| doctor["services"]["qci2c"] = json!(3));
+    let (facts, report) = bench.diagnose(&offline());
+    assert_eq!(report.check("service_qci2c").unwrap().status, Status::Fail);
+    let stale_plan = plan::repair(&offline(), &facts, &report, &["service_qci2c".into()], None).unwrap();
+    bench.sim.edit(|doctor, _| doctor["services"]["qci2c"] = serde_json::Value::Null);
+    assert!(matches!(bench.run(stale_plan), Err(Error::Stale(_))));
+
+    bench.sim.edit(|doctor, _| doctor["services"]["qci2c"] = json!(3));
+    let (facts, report) = bench.diagnose(&offline());
+    let repair_plan = plan::repair(&offline(), &facts, &report, &["service_qci2c".into()], None).unwrap();
+    bench.run(repair_plan).unwrap();
+    let (after_facts, after_report) = bench.diagnose(&offline());
+    assert_eq!(after_facts.services.get("qci2c"), Some(&Some(4)));
+    assert_eq!(after_report.check("service_qci2c").unwrap().status, Status::Pass);
+}
+
+#[test]
 fn driver_changes() {
     for (target, sim) in [(offline(), SimPhone::woa()), (WinTarget::Local, SimPhone::woa().online())] {
         let bench = Bench::new(sim.with_typical_problems());

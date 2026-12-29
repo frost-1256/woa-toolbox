@@ -132,6 +132,39 @@ fn repair_plan_lists_every_change() {
 }
 
 #[test]
+fn repair_plan_skips_absent_qci2c_and_repairs_active_qci2c() {
+    let target = WinTarget::offline("R", Some("Y")).unwrap();
+
+    // Absent qci2c (OSS QUPv3) passes and never enters the repair plan.
+    let mut absent = healthy_example(true);
+    absent["services"]["qci2c"] = Value::Null;
+    absent["sleep_study_disabled"] = Value::Null;
+    let absent: Snapshot = serde_json::from_value(absent).unwrap();
+    let report = doctor::evaluate(&absent, &target);
+    assert_eq!(report.check("service_qci2c").unwrap().status, doctor::Status::Pass);
+    assert_eq!(report.recommended(), ["sleep_study"]);
+    let plan = repair(&target, &absent, &report, &report.recommended(), None).unwrap();
+    assert_eq!(plan.steps[1].commands.len(), 1);
+    assert!(!plan.steps[1].commands[0].contains("qci2c"));
+    assert!(repair(&target, &absent, &report, &["service_qci2c".into()], None).is_err());
+
+    // Start == 4 passes with no repair.
+    let disabled: Snapshot = serde_json::from_value(healthy_example(true)).unwrap();
+    let report = doctor::evaluate(&disabled, &target);
+    assert_eq!(report.check("service_qci2c").unwrap().status, doctor::Status::Pass);
+    assert!(report.recommended().is_empty());
+
+    // Start == 3 fails and plans Start = 4.
+    let mut active = healthy_example(true);
+    active["services"]["qci2c"] = json!(3);
+    let active: Snapshot = serde_json::from_value(active).unwrap();
+    let report = doctor::evaluate(&active, &target);
+    assert_eq!(report.check("service_qci2c").unwrap().status, doctor::Status::Fail);
+    let plan = repair(&target, &active, &report, &report.recommended(), None).unwrap();
+    assert_eq!(plan.steps[1].commands, ["SYSTEM\\ControlSet001\\Services\\qci2c  Start = dword:00000004"]);
+}
+
+#[test]
 fn plans_as_json_are_marked_as_not_executed() {
     let plan = partition_backup(&device(DeviceMode::Recovery), &pair_of(SimPhone::woa()), &["persist".into()]).unwrap();
     let value = plan.to_json();

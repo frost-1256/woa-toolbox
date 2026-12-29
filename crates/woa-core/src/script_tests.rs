@@ -269,6 +269,54 @@ fn offline_diagnosis_repair_and_second_diagnosis() {
 }
 
 #[test]
+fn absent_qci2c_passes_and_repair_does_not_create_service_key() {
+    let lab = Lab::new("qci2c_absent", WinTarget::Offline { win: 'R', esp: Some('Y') });
+    let _: Value = lab.run(
+        Script::Collect,
+        Some("$Hklm.DeleteSubKeyTree('WOA_TB_SYS\\ControlSet001\\Services\\qci2c', $false); '{}'"),
+        json!({}),
+    );
+
+    let facts = lab.collect();
+    assert_eq!(facts.services.get("qci2c"), Some(&None));
+    let report = doctor::evaluate(&facts, &lab.target);
+    let qci2c = report.check("service_qci2c").unwrap();
+    assert_eq!(qci2c.status, Status::Pass, "{}", qci2c.detail);
+    assert!(qci2c.detail.contains("OSS QUPv3"), "{}", qci2c.detail);
+    assert!(qci2c.repair.is_none());
+    assert!(!report.recommended().iter().any(|id| id == "service_qci2c"));
+
+    // Repairing other items must not create Services\qci2c.
+    let ops = doctor::repair_ops(&facts, &report, &["sleep_study".into()], None).unwrap();
+    let applied = lab.apply(&facts.control_set, &ops);
+    assert_eq!(applied.error, "");
+    let exists: bool = lab.run(
+        Script::Collect,
+        Some("ConvertTo-Json ([bool](Test-Key 'WOA_TB_SYS\\ControlSet001\\Services\\qci2c'))"),
+        json!({}),
+    );
+    assert!(!exists, "repair must not create Services\\qci2c");
+
+    // Re-adding qci2c with Start=3 must fail and repair cleanly to Start=4.
+    let _: Value = lab.run(
+        Script::Collect,
+        Some(
+            "$k = $Hklm.CreateSubKey('WOA_TB_SYS\\ControlSet001\\Services\\qci2c'); \
+             $k.SetValue('Start', 3, 'DWord'); $k.Dispose(); '{}'",
+        ),
+        json!({}),
+    );
+    let facts = lab.collect();
+    assert_eq!(facts.services.get("qci2c"), Some(&Some(3)));
+    let report = doctor::evaluate(&facts, &lab.target);
+    assert_eq!(report.check("service_qci2c").unwrap().status, Status::Fail);
+    let ops = doctor::repair_ops(&facts, &report, &["service_qci2c".into()], None).unwrap();
+    assert_eq!(lab.apply(&facts.control_set, &ops).error, "");
+    assert_eq!(lab.value("WOA_TB_SYS\\ControlSet001\\Services\\qci2c", "Start"), "4");
+    assert_eq!(doctor::evaluate(&lab.collect(), &lab.target).check("service_qci2c").unwrap().status, Status::Pass);
+}
+
+#[test]
 fn configuration_export_is_portable() {
     let lab = Lab::new("export", WinTarget::Offline { win: 'R', esp: Some('Y') });
     let exported: Value = lab.run(Script::ConfigBackup, None, doctor::backup_params());

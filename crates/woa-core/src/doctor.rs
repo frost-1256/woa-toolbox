@@ -22,11 +22,33 @@ const DISABLED_DEVICES: [(&str, &str, &str); 5] = [
     ("VEN_QCOM&DEV_0A36&SUBSYS_IDP07325&REV_0118", "旧 GPU (qcdxkm)", "0"),
 ];
 
-/// Service name, wanted start type, what goes wrong otherwise.
-const SERVICES: [(&str, u32, &str); 3] = [
-    ("qci2c", 4, "4 以外では WHEA 0x124 の原因になります"),
-    ("cnghwassist", 4, "4 以外では起動に失敗することがあります"),
-    ("QcTrEE", 3, "PIL と Wi-Fi の連鎖に必要です"),
+struct ServiceRule {
+    name: &'static str,
+    wanted: u32,
+    why: &'static str,
+    /// When `Some`, absence of the service key is `Pass` with this detail; otherwise `Warn`.
+    absent_ok: Option<&'static str>,
+}
+
+const SERVICES: [ServiceRule; 3] = [
+    ServiceRule {
+        name: "qci2c",
+        wanted: 4,
+        why: "4 以外では WHEA 0x124 の原因になります",
+        absent_ok: Some("未導入 / 削除済み (OSS QUPv3 構成では正常)"),
+    },
+    ServiceRule {
+        name: "cnghwassist",
+        wanted: 4,
+        why: "4 以外では起動に失敗することがあります",
+        absent_ok: None,
+    },
+    ServiceRule {
+        name: "QcTrEE",
+        wanted: 3,
+        why: "PIL と Wi-Fi の連鎖に必要です",
+        absent_ok: None,
+    },
 ];
 
 const SECURE_SERVICES: [&str; 3] = [
@@ -217,7 +239,7 @@ pub fn collect(shell: &PowerShell, target: &WinTarget) -> Result<Snapshot> {
 pub(crate) fn collect_params() -> serde_json::Value {
     json!({
         "devices": DISABLED_DEVICES.map(|d| d.0),
-        "services": SERVICES.map(|s| s.0),
+        "services": SERVICES.map(|s| s.name),
         "subsystems": [
             { "id": PILC, "subkeys": ["IMEM", "PGCM", "PilConfig", "SubsystemLoad\\WPSS"] },
             { "id": WPSS, "subkeys": ["Desktop\\0", "Mappings", "PDInfo", "Resources"] },
@@ -613,26 +635,33 @@ impl Builder<'_> {
     }
 
     fn services(&mut self) {
-        for (name, wanted, why) in SERVICES {
-            let id = format!("service_{name}");
-            let title = format!("{name} の Start");
-            match self.facts.services.get(name).copied().flatten() {
-                None => {
-                    self.add(&id, Group::Services, title, Status::Warn, "サービスがありません（ドライバー未導入？）")
-                }
-                Some(start) if start == wanted => {
+        for rule in SERVICES {
+            let id = format!("service_{}", rule.name);
+            let title = format!("{} の Start", rule.name);
+            match self.facts.services.get(rule.name).copied().flatten() {
+                None => match rule.absent_ok {
+                    Some(detail) => self.add(&id, Group::Services, title, Status::Pass, detail),
+                    None => self.add(
+                        &id,
+                        Group::Services,
+                        title,
+                        Status::Warn,
+                        "サービスがありません（ドライバー未導入？）",
+                    ),
+                },
+                Some(start) if start == rule.wanted => {
                     self.add(&id, Group::Services, title, Status::Pass, format!("Start={start}"));
                 }
                 Some(start) => {
-                    let op = SystemOp::dword(self.cs(&format!("Services\\{name}")), "Start", wanted);
+                    let op = SystemOp::dword(self.cs(&format!("Services\\{}", rule.name)), "Start", rule.wanted);
                     self.add(
                         &id,
                         Group::Services,
                         title,
                         Status::Fail,
-                        format!("Start={start}（正: {wanted}）。{why}"),
+                        format!("Start={start}（正: {}）。{}", rule.wanted, rule.why),
                     );
-                    self.repair(&format!("Start を {wanted} にする"), vec![op]);
+                    self.repair(&format!("Start を {} にする", rule.wanted), vec![op]);
                 }
             }
         }

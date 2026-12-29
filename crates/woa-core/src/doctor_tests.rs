@@ -169,7 +169,11 @@ fn absent_subsystem_keys_are_made_only_offline() {
 
 #[test]
 fn service_start_types() {
-    for (name, wrong, wanted) in [("qci2c", 0, 4), ("cnghwassist", 0, 4), ("QcTrEE", 0, 3)] {
+    for (name, wrong, wanted, absent_status) in [
+        ("qci2c", 0, 4, Status::Pass),
+        ("cnghwassist", 0, 4, Status::Warn),
+        ("QcTrEE", 0, 3, Status::Warn),
+    ] {
         let id = format!("service_{name}");
         let (facts, report, check) = broken(true, &id, |f| f["services"][name] = json!(wrong));
         assert_eq!(check.status, Status::Fail);
@@ -178,8 +182,49 @@ fn service_start_types() {
             [format!("SYSTEM\\ControlSet001\\Services\\{name}  Start = dword:{wanted:08x}")]
         );
         let (.., check) = broken(true, &id, |f| f["services"][name] = Value::Null);
-        assert_eq!(check.status, Status::Warn);
+        assert_eq!(check.status, absent_status, "{name}");
         assert!(check.repair.is_none());
+    }
+}
+
+#[test]
+fn qci2c_states_for_oss_qupv3_and_stock_drivers() {
+    // Absent (null or omitted key) is Pass with no repair, for the 100% OSS spacewar-qup configuration.
+    for is_offline in [true, false] {
+        let (_, report, check) = broken(is_offline, "service_qci2c", |f| f["services"]["qci2c"] = Value::Null);
+        assert_eq!(check.status, Status::Pass);
+        assert!(check.detail.contains("OSS QUPv3"), "{}", check.detail);
+        assert!(check.repair.is_none());
+        assert!(report.recommended().is_empty());
+
+        let (_, report, check) = broken(is_offline, "service_qci2c", |f| {
+            f["services"].as_object_mut().unwrap().remove("qci2c");
+        });
+        assert_eq!(check.status, Status::Pass);
+        assert!(check.repair.is_none());
+        assert!(report.recommended().is_empty());
+    }
+
+    // Start == 4 continues to pass.
+    let (.., check) = broken(true, "service_qci2c", |f| f["services"]["qci2c"] = json!(4));
+    assert_eq!(check.status, Status::Pass);
+    assert_eq!(check.detail, "Start=4");
+    assert!(check.repair.is_none());
+
+    // Any active Start value (0/1/2/3) fails and repairs to Start=4 without creating the key.
+    for start in [0, 1, 2, 3] {
+        let (facts, report, check) = broken(true, "service_qci2c", |f| f["services"]["qci2c"] = json!(start));
+        assert_eq!(check.status, Status::Fail, "start={start}");
+        assert!(check.detail.contains("WHEA 0x124"), "{}", check.detail);
+        assert_eq!(
+            repair_ops(&facts, &report, &["service_qci2c".into()], None).unwrap(),
+            [SystemOp::Dword {
+                path: "ControlSet001\\Services\\qci2c".into(),
+                name: "Start".into(),
+                value: 4,
+                create: false,
+            }]
+        );
     }
 }
 
