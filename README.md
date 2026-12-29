@@ -7,7 +7,7 @@ Nothing Phone (1)（spacewar / SM7325）で動く Windows on ARM を診断・修
 | 画面 | 内容 |
 |---|---|
 | ホーム | 端末の検出とモード判定、再起動、リカバリの Mass Storage 有効化 |
-| ドクター | 端末の Windows を 29 項目で診断し、既知の問題を修復。Wi-Fi とレジストリ構成の保存と復元 |
+| ドクター | 端末の Windows を 31 項目で診断し、既知の問題を修復（ADSP・OSS QUPv3・指紋認証に対応）。Wi-Fi とレジストリ構成の保存と復元 |
 | GPU ドライバー | Akatsuki Epinephrine の状態、WDDM モード、`umd.cfg`、WARP 緊急フォールバック、ログ |
 | UEFI | イメージの管理、GitHub Actions からのダウンロード、RAM からの起動 |
 | パーティション | GPT の検証、バックアップと復元、LineageOS に戻す、Windows のインストール |

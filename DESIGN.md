@@ -1,6 +1,6 @@
 # WoA Toolbox 設計書 v2.0
 
-2026-12-26 時点の設計です。Flutter 版（v0.4 まで）の設計書は、タグ `archive/flutter-v1` にあります。
+2026-12-29 時点の設計です。Flutter 版（v0.4 まで）の設計書は、タグ `archive/flutter-v1` にあります。
 
 ## 1. 対象と目的
 
@@ -98,7 +98,14 @@ PowerShell は事実を集めて JSON で返すだけで、判定と修復の組
 - ESP を指定しないときは BCD を確認しません。`/store` のない `bcdedit` は、この PC の設定を読むためです。
 - SAM は `Domains\Account\Users` と `SAM\Domains\Account\Users` の両方を探します。取り出すのはアカウントごとの時刻だけです。
 
-29 項目は、`spacewar-doctor.ps1` の 22 項目に次の 7 項目を足したものです: `nointegritychecks`、起動を妨げる BCD の値、SSDD、WLAN のデバッグログ、SAM の `PwdLastSet`、Sysprep の状態、OOBE の状態。
+31 項目は、`spacewar-doctor.ps1` の 22 項目に次の 9 項目を足したものです: `nointegritychecks`、起動を妨げる BCD の値、SSDD、WLAN のデバッグログ、SAM の `PwdLastSet`、Sysprep の状態、OOBE の状態、OSS QUPv3（`spacewar-qup`）、Windows Hello 指紋認証（`spacewar-fingerprint`）。
+
+最新の OSS 構成（DSDT v35+/v36）に合わせた判定規則です。
+
+- ADSP（`ACPI\QCOM0A1B`）は DSDT v35+/v36 + `spacewar_adsp.mbn` 環境で有効（`ConfigFlags=0`）のままバッテリー・音声・センサーを動かす構成が正常なため、動作中なら Pass とします。オフライン診断や未起動時は古い DSDT 向けの任意修復（初期選択オフ）として Warn にします。
+- タッチ電源（TSCP / `ACPI\QCOM0AF0\0`）は、新 DSDT の FT3680 SPI 単体構成（`ACPI\FTSX3680\0` が動作中）では存在しないため Skip とします。
+- OSS QUPv3（`spacewar-qup`: `EpiI2c` / `EpiI2cSpb` / `EpiUart` / `EpiGpi` / `EpiSpi`）は、`EpiI2cSpb` の未使用バスが意図的に `CM_PROB_DISABLED`（Code 22）となる構成を含めて、1 インスタンス以上が動作中かつ障害がなければ Pass とします。`qci2c` 未導入も Pass です。
+- Windows Hello 指紋認証（`spacewar-fingerprint`）は、`SpacewarFpWbdi` デバイス、`SpacewarEngineAdapter.dll`、`WbioSrvc`、`SpacewarFodOverlay` を確認します（未導入時は Skip）。
 
 修復の規則です。
 
@@ -152,6 +159,6 @@ PowerShell は事実を集めて JSON で返すだけで、判定と修復の組
 
 テストで実機は使いません。ハイブの読み込み（`reg load`）と本物の BCD の変更は管理者の権限が必要なため、自動テストの対象外です。
 
-## 10. 外部のスクリプトについての注意
+## 10. 埋め込み PowerShell スクリプトについての設計方針
 
-`spacewar-kit` の `spacewar-apply.ps1` は使いません。`Set-RegDwordSafe` が値を書く前に `New-Item -Force` を呼び、既存のキーを値とサブキーごと消してしまうためです。`-OfflineEspRoot` を省略すると、この PC の BCD を変更する問題もあります。
+`woa-toolbox` は外部の `spacewar-kit` スクリプトを呼び出さず、自身のバイナリに埋め込んだ自己完結型の PowerShell スクリプト（`collect.ps1` / `apply.ps1` 等）だけを実行します。判定・修復計画・承認・ターゲット検証（ホスト PC の BCD やレジストリを誤って書き換えないガード）をすべて Rust 側で一元管理し、既存のレジストリキーを消さずに値単位で書き換えと読み戻し検証まで一貫して保証するためです（過去の外部スクリプトにあった既存キーの上書き消去やオフライン ESP 未指定時のホスト BCD 参照といった事故を構造的に防ぎます）。

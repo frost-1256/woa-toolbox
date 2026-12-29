@@ -116,22 +116,67 @@ try {
 
     if (-not $offline) {
         $all = @(Get-PnpDevice -ErrorAction SilentlyContinue)
+        $drvVer = {
+            param([string]$InstanceId)
+            $v = (Get-PnpDeviceProperty -InstanceId $InstanceId `
+                -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+            if ($null -ne $v) { [string]$v } else { $null }
+        }
+        $adspHit = $all | Where-Object { $_.InstanceId -like 'ACPI\QCOM0A1B\*' } |
+            Sort-Object { [string]$_.Status -ne 'OK' } | Select-Object -First 1
+        $adsp = if ($adspHit) {
+            [ordered]@{
+                status = [string]$adspHit.Status
+                problem = [string]$adspHit.Problem
+                name = $adspHit.FriendlyName
+            }
+        } else { $null }
+        $qup = @(foreach ($svc in 'EpiI2c', 'EpiI2cSpb', 'EpiUart', 'EpiGpi', 'EpiSpi') {
+            $devs = @($all | Where-Object { $_.Service -eq $svc })
+            $ok = @($devs | Where-Object { [string]$_.Status -eq 'OK' })
+            $disabled = @($devs | Where-Object { [string]$_.Status -ne 'OK' -and [string]$_.Problem -eq 'CM_PROB_DISABLED' })
+            $fault = @($devs | Where-Object { [string]$_.Status -ne 'OK' -and [string]$_.Problem -ne 'CM_PROB_DISABLED' })
+            $first = if ($ok.Count) { $ok[0] } elseif ($devs.Count) { $devs[0] } else { $null }
+            [ordered]@{
+                service = $svc
+                ok_count = $ok.Count
+                disabled_count = $disabled.Count
+                fault_count = $fault.Count
+                version = if ($first) { & $drvVer $first.InstanceId } else { $null }
+            }
+        })
+        $fpHit = $all | Where-Object { $_.Service -eq 'SpacewarFpWbdi' -or $_.InstanceId -like 'ROOT\BIOMETRIC\*' } |
+            Sort-Object { [string]$_.Status -ne 'OK' } | Select-Object -First 1
+        $wbio = Get-Service -Name 'WbioSrvc' -ErrorAction SilentlyContinue
+        $fod = Get-Service -Name 'SpacewarFodOverlay' -ErrorAction SilentlyContinue
+        $fingerprint = [ordered]@{
+            present = [bool]$fpHit
+            status = if ($fpHit) { [string]$fpHit.Status } else { $null }
+            problem = if ($fpHit) { [string]$fpHit.Problem } else { $null }
+            name = if ($fpHit) { $fpHit.FriendlyName } else { $null }
+            version = if ($fpHit) { & $drvVer $fpHit.InstanceId } else { $null }
+            engine_adapter = [bool](Test-Path (Join-Path $env:SystemRoot 'System32\WinBioPlugIns\SpacewarEngineAdapter.dll'))
+            wbio_srvc = if ($wbio) { [string]$wbio.Status } else { $null }
+            fod_overlay = if ($fod) { [string]$fod.Status } else { $null }
+        }
         $out.online = [ordered]@{
             cpus = [int64](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
             pnp = @(foreach ($item in $P.pnp) {
                 $hit = $all | Where-Object { $_.InstanceId -like $item.match } |
-                    Sort-Object { $_.Status -ne 'OK' } | Select-Object -First 1
+                    Sort-Object { [string]$_.Status -ne 'OK' } | Select-Object -First 1
                 $row = [ordered]@{ key = $item.key; id = $null; status = $null; problem = $null; name = $null; version = $null }
                 if ($hit) {
                     $row.id = $hit.InstanceId
                     $row.status = [string]$hit.Status
                     $row.problem = [string]$hit.Problem
                     $row.name = $hit.FriendlyName
-                    $row.version = [string](Get-PnpDeviceProperty -InstanceId $hit.InstanceId `
-                        -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+                    $row.version = & $drvVer $hit.InstanceId
                 }
                 $row
             })
+            adsp = $adsp
+            qup = $qup
+            fingerprint = $fingerprint
         }
     }
 } finally {

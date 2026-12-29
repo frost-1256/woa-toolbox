@@ -89,7 +89,7 @@ enum Event {
     Elevated(bool),
     Phone(String, Result<PhoneInfo>),
     Volumes(Result<Volumes>),
-    Doctor(Result<Diagnosis>),
+    Doctor(Result<Box<Diagnosis>>),
     Driver(Result<Box<Driver>>),
     Builds(Result<Builds>),
     Image(Task, Result<Entry>),
@@ -519,7 +519,7 @@ impl App {
                 }
             }
             Event::Doctor(result) => {
-                self.doctor = self.finish(Task::Doctor, result);
+                self.doctor = self.finish(Task::Doctor, result).map(|d| *d);
                 self.selected = self.doctor.iter().flat_map(|d| d.report.recommended()).collect();
                 self.drop_impossible_repairs();
             }
@@ -677,10 +677,8 @@ impl App {
     pub fn run_doctor(&mut self) {
         match self.target() {
             Ok(target) => self.spawn(Task::Doctor, move |core, _| {
-                Event::Doctor(doctor::diagnose(&core.shell(), &target).map(|(facts, report)| Diagnosis {
-                    target,
-                    facts,
-                    report,
+                Event::Doctor(doctor::diagnose(&core.shell(), &target).map(|(facts, report)| {
+                    Box::new(Diagnosis { target, facts, report })
                 }))
             }),
             Err(e) => self.notice = Some(e.to_string()),

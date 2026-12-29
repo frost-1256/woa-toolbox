@@ -38,8 +38,13 @@ fn healthy_phone_passes_online_and_offline() {
             .collect();
         assert!(bad.is_empty(), "{bad:?}");
         assert!(report.recommended().is_empty());
-        // The 22 checks of spacewar-doctor.ps1 and seven more.
-        assert_eq!(report.checks.len(), 29);
+        // The 22 checks of spacewar-doctor.ps1 plus nine additions (including OSS QUPv3 and fingerprint).
+        assert_eq!(report.checks.len(), 31);
+        assert_eq!(report.check("disable_QCOM0A1B").unwrap().status, Status::Pass);
+        let expected_hw = if is_offline { Status::Skip } else { Status::Pass };
+        assert_eq!(report.check("qup_oss").unwrap().status, expected_hw);
+        assert_eq!(report.check("fingerprint").unwrap().status, expected_hw);
+        assert_eq!(report.check("tscp").unwrap().status, Status::Skip);
     }
 }
 
@@ -72,6 +77,11 @@ fn every_kit_check_is_present_and_ids_are_unique() {
     ];
     assert_eq!(kit.len(), 22);
     for id in kit {
+        // Modern DSDT v36 + SPI FT3680 has no TSCP (ACPI\QCOM0AF0\0), so tscp is Skip when touch is OK.
+        let expected = if id == "tscp" { Status::Skip } else { Status::Pass };
+        assert!(report.check(id).is_some_and(|c| c.status == expected), "{id}");
+    }
+    for id in ["qup_oss", "fingerprint"] {
         assert!(report.check(id).is_some_and(|c| c.status == Status::Pass), "{id}");
     }
     let mut ids: Vec<_> = report.checks.iter().map(|c| &c.id).collect();
@@ -132,12 +142,13 @@ fn without_an_esp_the_boot_configuration_is_skipped() {
 
 #[test]
 fn enabled_subsystems_are_switched_off_and_other_flags_kept() {
-    for (index, id) in ["QCOM0A1B", "QCOM0A1C", "QCOM0A1E", "QCOM0AB0", "QCOM0A36"].into_iter().enumerate() {
+    for (index, id) in [(1, "QCOM0A1C"), (2, "QCOM0A1E"), (3, "QCOM0AB0"), (4, "QCOM0A36")] {
         let check_id = format!("disable_{id}");
         let (facts, report, check) = broken(true, &check_id, |f| {
             f["devices"][index]["instances"][0]["config_flags"] = json!(0x40);
         });
         assert_eq!(check.status, Status::Fail, "{id}");
+        assert!(check.repair.as_ref().unwrap().recommended, "{id}");
         let ops = ops_for(&facts, &report, &check_id);
         assert!(
             ops[0].contains("ConfigFlags = dword:00000041") && ops[0].contains(id.trim_start_matches("QCOM")),
@@ -152,19 +163,76 @@ fn enabled_subsystems_are_switched_off_and_other_flags_kept() {
 }
 
 #[test]
-fn absent_subsystem_keys_are_made_only_offline() {
-    let remove = |f: &mut Value| f["devices"][0] = json!({ "id": "QCOM0A1B", "present": false, "instances": [] });
-    let (facts, report, check) = broken(true, "disable_QCOM0A1B", remove);
+fn adsp_states_for_modern_and_legacy_dsdt() {
+    // Online with ConfigFlags=0 and ADSP PnP OK -> Pass with no repair (DSDT v35+ / spacewar_adsp.mbn).
+    let (_, report) = report_of(&healthy_example(false));
+    let check = report.check("disable_QCOM0A1B").unwrap();
+    assert_eq!(check.status, Status::Pass);
+    assert!(check.detail.contains("ConfigFlags=0") && check.detail.contains("DSDT v35+"), "{}", check.detail);
+    assert!(check.repair.is_none());
+
+    // Disabled (ConfigFlags=1) passes both online and offline with no repair.
+    for is_offline in [true, false] {
+        let (.., check) = broken(is_offline, "disable_QCOM0A1B", |f| {
+            f["devices"][0]["instances"][0]["config_flags"] = json!(1);
+        });
+        assert_eq!(check.status, Status::Pass);
+        assert!(check.detail.contains("ConfigFlags=1"), "{}", check.detail);
+        assert!(check.repair.is_none());
+    }
+
+    // Online with ConfigFlags=0 but ADSP PnP broken or absent -> Warn + opt-in repair (recommended == false).
+    let (facts, report, check) = broken(false, "disable_QCOM0A1B", |f| {
+        f["devices"][0]["instances"][0]["config_flags"] = json!(0x40);
+        f["online"]["adsp"]["status"] = json!("Error");
+        f["online"]["adsp"]["problem"] = json!("CM_PROB_FAILED_START");
+    });
     assert_eq!(check.status, Status::Warn);
+    assert!(check.detail.contains("CM_PROB_FAILED_START"), "{}", check.detail);
+    assert!(!check.repair.as_ref().unwrap().recommended);
+    assert!(report.recommended().is_empty());
+    assert!(ops_for(&facts, &report, "disable_QCOM0A1B")[0].contains("ConfigFlags = dword:00000041"));
+
+    let (.., check) = broken(false, "disable_QCOM0A1B", |f| {
+        f["online"]["adsp"] = Value::Null;
+    });
+    assert_eq!(check.status, Status::Warn);
+    assert!(!check.repair.as_ref().unwrap().recommended);
+
+    // Offline with ConfigFlags=0 (or null) -> Warn + opt-in repair (recommended == false).
+    for flag in [json!(0), json!(0x40), Value::Null] {
+        let (facts, report, check) = broken(true, "disable_QCOM0A1B", |f| {
+            f["devices"][0]["instances"][0]["config_flags"] = flag.clone();
+        });
+        assert_eq!(check.status, Status::Warn, "{flag}");
+        assert!(check.detail.contains("DSDT v35+"), "{}", check.detail);
+        assert!(!check.repair.as_ref().unwrap().recommended);
+        assert!(report.recommended().is_empty());
+        let expected = if flag == json!(0x40) { "dword:00000041" } else { "dword:00000001" };
+        assert!(ops_for(&facts, &report, "disable_QCOM0A1B")[0].contains(expected));
+    }
+}
+
+#[test]
+fn absent_subsystem_keys_are_made_only_offline() {
+    let remove_adsp = |f: &mut Value| f["devices"][0] = json!({ "id": "QCOM0A1B", "present": false, "instances": [] });
+    let (facts, report, check) = broken(true, "disable_QCOM0A1B", remove_adsp);
+    assert_eq!(check.status, Status::Warn);
+    assert!(!check.repair.as_ref().unwrap().recommended);
     assert_eq!(
         ops_for(&facts, &report, "disable_QCOM0A1B"),
         [
             "SYSTEM\\ControlSet001\\Enum\\ACPI\\QCOM0A1B\\2&daba3ff&0  ConfigFlags = dword:00000001（キーが無ければ作成）"
         ]
     );
-    let (.., check) = broken(false, "disable_QCOM0A1B", remove);
+    let (.., check) = broken(false, "disable_QCOM0A1B", remove_adsp);
     assert_eq!(check.status, Status::Warn);
     assert!(check.repair.is_none(), "PnP owns the key on a running system");
+
+    let remove_amss = |f: &mut Value| f["devices"][1] = json!({ "id": "QCOM0A1C", "present": false, "instances": [] });
+    let (.., check) = broken(true, "disable_QCOM0A1C", remove_amss);
+    assert_eq!(check.status, Status::Warn);
+    assert!(check.repair.as_ref().unwrap().recommended);
 }
 
 #[test]
@@ -411,7 +479,7 @@ fn sysprep_and_oobe_states() {
 fn online_hardware_states() {
     let (.., check) = broken(false, "cpu_cores", |f| f["online"]["cpus"] = json!(4));
     assert_eq!(check.status, Status::Warn);
-    for (index, id) in ["epinephrine", "touch", "tscp", "bluetooth", "wifi"].into_iter().enumerate() {
+    for (index, id) in [(0, "epinephrine"), (1, "touch"), (3, "bluetooth"), (4, "wifi")] {
         let (.., check) = broken(false, id, |f| {
             f["online"]["pnp"][index]["status"] = json!("Error");
             f["online"]["pnp"][index]["problem"] = json!("CM_PROB_FAILED_ADD");
@@ -424,6 +492,154 @@ fn online_hardware_states() {
     let (.., check) = broken(false, "epinephrine", |f| f["online"]["pnp"][0]["version"] = json!("21.0.0.1"));
     assert_eq!(check.status, Status::Fail);
     assert!(check.detail.contains("20.x"));
+
+    // TSCP absent while Touch (FT3680) is OK -> Skip (SPI standalone / modern DSDT).
+    let (_, report) = report_of(&healthy_example(false));
+    let tscp = report.check("tscp").unwrap();
+    assert_eq!(tscp.status, Status::Skip);
+    assert!(tscp.detail.contains("FT3680"), "{}", tscp.detail);
+
+    // TSCP absent while Touch is broken or missing -> Fail.
+    let (.., check) = broken(false, "tscp", |f| {
+        f["online"]["pnp"][1]["status"] = json!("Error");
+    });
+    assert_eq!(check.status, Status::Fail);
+    let (.., check) = broken(false, "tscp", |f| {
+        f["online"]["pnp"][1]["id"] = Value::Null;
+    });
+    assert_eq!(check.status, Status::Fail);
+
+    // Legacy DSDT with TSCP present: OK -> Pass, Error -> Fail.
+    let (.., check) = broken(false, "tscp", |f| {
+        f["online"]["pnp"][2] = json!({
+            "key": "tscp",
+            "id": "ACPI\\QCOM0AF0\\0",
+            "status": "OK",
+            "problem": "CM_PROB_NONE",
+            "name": "TSCP",
+            "version": "1.0.0.0",
+        });
+    });
+    assert_eq!(check.status, Status::Pass);
+    let (.., check) = broken(false, "tscp", |f| {
+        f["online"]["pnp"][2] = json!({
+            "key": "tscp",
+            "id": "ACPI\\QCOM0AF0\\0",
+            "status": "Error",
+            "problem": "CM_PROB_FAILED_ADD",
+            "name": "TSCP",
+            "version": "1.0.0.0",
+        });
+    });
+    assert_eq!(check.status, Status::Fail);
+    assert!(check.detail.contains("CM_PROB_FAILED_ADD"));
+}
+
+#[test]
+fn oss_qupv3_states() {
+    // Offline -> Skip.
+    let (_, offline_report) = report_of(&healthy_example(true));
+    assert_eq!(offline_report.check("qup_oss").unwrap().status, Status::Skip);
+
+    // Online with healthy spacewar-qup including EpiI2cSpb disabled unused buses -> Pass.
+    let (_, report) = report_of(&healthy_example(false));
+    let qup = report.check("qup_oss").unwrap();
+    assert_eq!(qup.status, Status::Pass);
+    assert!(qup.detail.contains("EpiI2c 1.0.0.7") && qup.detail.contains("EpiI2cSpb 1.0.0.5"), "{}", qup.detail);
+
+    // Online with all 5 absent (0 devices) -> Skip.
+    let (.., check) = broken(false, "qup_oss", |f| {
+        for item in f["online"]["qup"].as_array_mut().unwrap() {
+            item["ok_count"] = json!(0);
+            item["disabled_count"] = json!(0);
+            item["fault_count"] = json!(0);
+        }
+    });
+    assert_eq!(check.status, Status::Skip);
+
+    // Online with a faulty instance -> Fail listing faulty driver.
+    let (.., check) = broken(false, "qup_oss", |f| {
+        f["online"]["qup"][1]["fault_count"] = json!(1);
+    });
+    assert_eq!(check.status, Status::Fail);
+    assert!(check.detail.contains("EpiI2cSpb"), "{}", check.detail);
+
+    // Online with installed driver having only disabled instances (ok_count == 0, fault_count == 0) -> Warn.
+    let (.., check) = broken(false, "qup_oss", |f| {
+        f["online"]["qup"][1]["ok_count"] = json!(0);
+        f["online"]["qup"][1]["disabled_count"] = json!(5);
+    });
+    assert_eq!(check.status, Status::Warn);
+    assert!(check.detail.contains("EpiI2cSpb"), "{}", check.detail);
+}
+
+#[test]
+fn fingerprint_states() {
+    // Offline -> Skip.
+    let (_, offline_report) = report_of(&healthy_example(true));
+    assert_eq!(offline_report.check("fingerprint").unwrap().status, Status::Skip);
+
+    // Online healthy -> Pass.
+    let (_, report) = report_of(&healthy_example(false));
+    let fp = report.check("fingerprint").unwrap();
+    assert_eq!(fp.status, Status::Pass);
+    assert_eq!(fp.detail, "OK / SpacewarFpWbdi 1.0.0.3 / WbioSrvc・FOD オーバーレイ動作中");
+
+    // Online not installed -> Skip.
+    let (.., check) = broken(false, "fingerprint", |f| {
+        f["online"]["fingerprint"]["present"] = json!(false);
+    });
+    assert_eq!(check.status, Status::Skip);
+
+    // Device status != OK -> Fail.
+    let (.., check) = broken(false, "fingerprint", |f| {
+        f["online"]["fingerprint"]["status"] = json!("Error");
+        f["online"]["fingerprint"]["problem"] = json!("CM_PROB_FAILED_START");
+    });
+    assert_eq!(check.status, Status::Fail);
+    assert!(check.detail.contains("CM_PROB_FAILED_START"), "{}", check.detail);
+
+    // Missing engine adapter DLL -> Fail.
+    let (.., check) = broken(false, "fingerprint", |f| {
+        f["online"]["fingerprint"]["engine_adapter"] = json!(false);
+    });
+    assert_eq!(check.status, Status::Fail);
+    assert!(check.detail.contains("SpacewarEngineAdapter.dll"), "{}", check.detail);
+
+    // Stopped WbioSrvc -> Warn.
+    let (.., check) = broken(false, "fingerprint", |f| {
+        f["online"]["fingerprint"]["wbio_srvc"] = json!("Stopped");
+    });
+    assert_eq!(check.status, Status::Warn);
+    assert!(check.detail.contains("WbioSrvc") && !check.detail.contains("SpacewarFodOverlay"), "{}", check.detail);
+
+    // Stopped SpacewarFodOverlay -> Warn.
+    let (.., check) = broken(false, "fingerprint", |f| {
+        f["online"]["fingerprint"]["fod_overlay"] = json!("Stopped");
+    });
+    assert_eq!(check.status, Status::Warn);
+    assert!(check.detail.contains("SpacewarFodOverlay") && !check.detail.contains("WbioSrvc"), "{}", check.detail);
+
+    // Both stopped -> Warn listing both.
+    let (.., check) = broken(false, "fingerprint", |f| {
+        f["online"]["fingerprint"]["wbio_srvc"] = Value::Null;
+        f["online"]["fingerprint"]["fod_overlay"] = json!("Stopped");
+    });
+    assert_eq!(check.status, Status::Warn);
+    assert!(check.detail.contains("WbioSrvc") && check.detail.contains("SpacewarFodOverlay"), "{}", check.detail);
+}
+
+#[test]
+fn legacy_online_json_without_new_fields_deserializes() {
+    let mut facts = healthy_example(false);
+    let online = facts["online"].as_object_mut().unwrap();
+    online.remove("adsp");
+    online.remove("qup");
+    online.remove("fingerprint");
+    let (_, report) = report_of(&facts);
+    assert_eq!(report.check("disable_QCOM0A1B").unwrap().status, Status::Warn);
+    assert_eq!(report.check("qup_oss").unwrap().status, Status::Skip);
+    assert_eq!(report.check("fingerprint").unwrap().status, Status::Skip);
 }
 
 #[test]

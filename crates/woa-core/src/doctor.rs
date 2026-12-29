@@ -1,7 +1,8 @@
 //! Health checks for Windows on spacewar, and the repair of everything that has a known fix.
 //!
 //! PowerShell only collects facts ([`Snapshot`]). Judging them and building repairs happens here, without
-//! any I/O, so every rule is covered by tests. The checks follow `spacewar-doctor.ps1` (2026-12-26).
+//! any I/O, so every rule is covered by tests. The checks cover `spacewar-doctor.ps1` plus the 2026-12-29
+//! OSS stack (DSDT v35+/v36 ADSP, SPI FT3680 touch, `spacewar-qup`, and `spacewar-fingerprint`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -210,6 +211,55 @@ pub struct OnlineFacts {
     pub cpus: u32,
     #[serde(default)]
     pub pnp: Vec<PnpFacts>,
+    #[serde(default)]
+    pub adsp: Option<AdspPnpFacts>,
+    #[serde(default)]
+    pub qup: Vec<QupFacts>,
+    #[serde(default)]
+    pub fingerprint: Option<FingerprintFacts>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AdspPnpFacts {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct QupFacts {
+    pub service: String,
+    #[serde(default)]
+    pub ok_count: u32,
+    #[serde(default)]
+    pub disabled_count: u32,
+    #[serde(default)]
+    pub fault_count: u32,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FingerprintFacts {
+    #[serde(default)]
+    pub present: bool,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub engine_adapter: bool,
+    #[serde(default)]
+    pub wbio_srvc: Option<String>,
+    #[serde(default)]
+    pub fod_overlay: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -478,7 +528,7 @@ pub(crate) fn apply_params(control_set: &str, ops: &[SystemOp]) -> Result<serde_
     }))
 }
 
-// -------------------------------------------------------------------------------------- the 22 checks
+// -------------------------------------------------------------------------------------- the 31 checks
 
 /// Reads one element from the output of `bcdedit /enum`.
 fn bcd_value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
@@ -513,6 +563,13 @@ impl Builder<'_> {
     fn repair(&mut self, summary: &str, ops: Vec<SystemOp>) {
         if let Some(check) = self.checks.last_mut() {
             check.repair = Some(Repair { summary: summary.to_owned(), recommended: true, ops, needs_backup: None });
+        }
+    }
+
+    /// Marks the repair of the last check as opt-in (not selected by default).
+    fn optional_repair(&mut self) {
+        if let Some(repair) = self.checks.last_mut().and_then(|c| c.repair.as_mut()) {
+            repair.recommended = false;
         }
     }
 
@@ -596,6 +653,10 @@ impl Builder<'_> {
             let base = format!("Enum\\ACPI\\{id}");
             let facts = self.facts.devices.iter().find(|d| d.id.eq_ignore_ascii_case(id));
             let instances = facts.filter(|d| d.present).map_or(&[][..], |d| &d.instances);
+            if id == "QCOM0A1B" {
+                self.adsp(&check, title, &base, instance, instances);
+                continue;
+            }
             if instances.is_empty() {
                 self.add(
                     &check,
@@ -632,6 +693,89 @@ impl Builder<'_> {
             self.add(&check, Group::Devices, title, Status::Fail, format!("有効のままです: {}", list.join(", ")));
             self.repair("ConfigFlags の bit 0 を立てて無効にする", ops);
         }
+    }
+
+    fn adsp(&mut self, check: &str, title: String, base: &str, instance: &str, instances: &[InstanceFacts]) {
+        if instances.is_empty() {
+            self.add(
+                check,
+                Group::Devices,
+                title,
+                Status::Warn,
+                "デバイスのキーがまだありません。DSDT v35+ と spacewar_adsp.mbn がある環境では不要です；古い DSDT では初回起動の前に無効化してください",
+            );
+            if self.facts.offline {
+                let op = SystemOp::Dword {
+                    path: self.cs(&format!("{base}\\{instance}")),
+                    name: "ConfigFlags".into(),
+                    value: 1,
+                    create: true,
+                };
+                self.repair("ConfigFlags=1 を先に作っておく（古い DSDT 用）", vec![op]);
+                self.optional_repair();
+            }
+            return;
+        }
+        let bad: Vec<_> = instances.iter().filter(|i| i.config_flags.unwrap_or(0) & 1 == 0).collect();
+        if bad.is_empty() {
+            self.add(
+                check,
+                Group::Devices,
+                title,
+                Status::Pass,
+                "無効（ConfigFlags=1）。DSDT v35+ でバッテリー・音声・センサーを使う場合は有効化できます",
+            );
+            return;
+        }
+        let ops = bad
+            .iter()
+            .map(|i| {
+                let path = self.cs(&format!("{base}\\{}", i.id));
+                SystemOp::dword(path, "ConfigFlags", i.config_flags.unwrap_or(0) | 1)
+            })
+            .collect();
+        if let Some(online) = &self.facts.online {
+            if online.adsp.as_ref().is_some_and(|a| a.status.as_deref() == Some("OK")) {
+                self.add(
+                    check,
+                    Group::Devices,
+                    title,
+                    Status::Pass,
+                    "有効（ConfigFlags=0、動作中 — DSDT v35+ / spacewar_adsp.mbn）",
+                );
+                return;
+            }
+            let detail = match &online.adsp {
+                Some(adsp) => {
+                    let state = adsp.status.as_deref().unwrap_or("不明");
+                    match adsp.problem.as_deref().filter(|p| !p.is_empty()) {
+                        Some(problem) => format!(
+                            "有効（ConfigFlags=0）ですが動作していません（{state} / {problem}）。古い DSDT では無効化が必要です"
+                        ),
+                        None => format!(
+                            "有効（ConfigFlags=0）ですが動作していません（{state}）。古い DSDT では無効化が必要です"
+                        ),
+                    }
+                }
+                None => {
+                    "有効（ConfigFlags=0）ですが PnP デバイスが動作していません。古い DSDT では無効化が必要です"
+                        .to_owned()
+                }
+            };
+            self.add(check, Group::Devices, title, Status::Warn, detail);
+            self.repair("ConfigFlags の bit 0 を立てて無効にする", ops);
+            self.optional_repair();
+            return;
+        }
+        self.add(
+            check,
+            Group::Devices,
+            title,
+            Status::Warn,
+            "有効（ConfigFlags=0）。DSDT v35+ と spacewar_adsp.mbn がある環境なら正常です；古い DSDT では無効化が必要です",
+        );
+        self.repair("ConfigFlags の bit 0 を立てて無効にする", ops);
+        self.optional_repair();
     }
 
     fn services(&mut self) {
@@ -899,21 +1043,26 @@ impl Builder<'_> {
             ],
         );
         // A fresh installation must run its setup, so this is never selected by default.
-        if let Some(repair) = self.checks.last_mut().and_then(|c| c.repair.as_mut()) {
-            repair.recommended = false;
-        }
+        self.optional_repair();
     }
 
     fn hardware(&mut self) {
         let group = Group::Hardware;
         let Some(online) = &self.facts.online else {
-            for (id, title) in std::iter::once(("cpu_cores", "CPU コア数")).chain(PNP.map(|p| (p.0, p.1))) {
+            let extra = [("qup_oss", "OSS QUPv3 (spacewar-qup)"), ("fingerprint", "指紋認証 (Windows Hello)")];
+            for (id, title) in std::iter::once(("cpu_cores", "CPU コア数")).chain(PNP.map(|p| (p.0, p.1))).chain(extra)
+            {
                 self.add(id, group, title, Status::Skip, "動作中の端末でだけ確認できます");
             }
             return;
         };
         let status = if online.cpus == 8 { Status::Pass } else { Status::Warn };
         self.add("cpu_cores", group, "CPU コア数", status, format!("{} コア", online.cpus));
+        let touch_ok = online
+            .pnp
+            .iter()
+            .find(|p| p.key == "touch")
+            .is_some_and(|p| p.id.is_some() && p.status.as_deref() == Some("OK"));
         for (key, title, pattern) in PNP {
             let found = online.pnp.iter().find(|p| p.key == key).filter(|p| p.id.is_some());
             let gpu = key == "epinephrine";
@@ -925,6 +1074,14 @@ impl Builder<'_> {
                         title,
                         Status::Warn,
                         "ACPI\\AKAT0001 がありません（v33-akat より前の DSDT？）",
+                    );
+                } else if key == "tscp" && touch_ok {
+                    self.add(
+                        key,
+                        group,
+                        title,
+                        Status::Skip,
+                        "未検出（FT3680 SPI 単体動作 / 新 DSDT では不要）",
                     );
                 } else {
                     self.add(key, group, title, Status::Fail, format!("見つかりません（{pattern}）"));
@@ -950,6 +1107,84 @@ impl Builder<'_> {
             }
             self.add(key, group, title, status, detail);
         }
+        self.qup_oss(online);
+        self.fingerprint(online);
+    }
+
+    fn qup_oss(&mut self, online: &OnlineFacts) {
+        let (id, title, group) = ("qup_oss", "OSS QUPv3 (spacewar-qup)", Group::Hardware);
+        let installed: Vec<&QupFacts> =
+            online.qup.iter().filter(|q| q.ok_count + q.disabled_count + q.fault_count > 0).collect();
+        if installed.is_empty() {
+            self.add(id, group, title, Status::Skip, "未導入（任意 OSS ドライバー）");
+            return;
+        }
+        let faulty: Vec<String> = installed
+            .iter()
+            .filter(|q| q.fault_count > 0)
+            .map(|q| format!("{} (異常 {} 件)", q.service, q.fault_count))
+            .collect();
+        if !faulty.is_empty() {
+            self.add(id, group, title, Status::Fail, format!("異常あり: {}", faulty.join(" / ")));
+            return;
+        }
+        if installed.iter().all(|q| q.ok_count > 0) {
+            let summary: Vec<String> = installed
+                .iter()
+                .map(|q| match q.version.as_deref().filter(|v| !v.is_empty()) {
+                    Some(ver) => format!("{} {ver}", q.service),
+                    None => q.service.clone(),
+                })
+                .collect();
+            self.add(id, group, title, Status::Pass, summary.join(" / "));
+            return;
+        }
+        let inactive: Vec<&str> = installed.iter().filter(|q| q.ok_count == 0).map(|q| q.service.as_str()).collect();
+        self.add(id, group, title, Status::Warn, format!("動作中のインスタンスがありません: {}", inactive.join(", ")));
+    }
+
+    fn fingerprint(&mut self, online: &OnlineFacts) {
+        let (id, title, group) = ("fingerprint", "指紋認証 (Windows Hello)", Group::Hardware);
+        let Some(fp) = online.fingerprint.as_ref().filter(|f| f.present) else {
+            self.add(id, group, title, Status::Skip, "未導入（任意 OSS ドライバー）");
+            return;
+        };
+        let state = fp.status.as_deref().unwrap_or("不明");
+        if state != "OK" {
+            let mut detail = format!("{state} / {}", fp.name.as_deref().unwrap_or("SpacewarFpWbdi"));
+            if let Some(ver) = fp.version.as_deref().filter(|v| !v.is_empty()) {
+                detail.push_str(&format!(" / {ver}"));
+            }
+            if let Some(problem) = fp.problem.as_deref().filter(|p| !p.is_empty()) {
+                detail.push_str(&format!(" / {problem}"));
+            }
+            self.add(id, group, title, Status::Fail, detail);
+            return;
+        }
+        if !fp.engine_adapter {
+            self.add(id, group, title, Status::Fail, "SpacewarEngineAdapter.dll が見つかりません");
+            return;
+        }
+        let wbio_ok = fp.wbio_srvc.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("Running"));
+        let fod_ok = fp.fod_overlay.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("Running"));
+        if !wbio_ok || !fod_ok {
+            let mut stopped = Vec::new();
+            if !wbio_ok {
+                let s = fp.wbio_srvc.as_deref().filter(|s| !s.is_empty()).unwrap_or("未検出");
+                stopped.push(format!("WbioSrvc ({s})"));
+            }
+            if !fod_ok {
+                let s = fp.fod_overlay.as_deref().filter(|s| !s.is_empty()).unwrap_or("未検出");
+                stopped.push(format!("SpacewarFodOverlay ({s})"));
+            }
+            self.add(id, group, title, Status::Warn, format!("サービスが停止しています: {}", stopped.join("、")));
+            return;
+        }
+        let drv = match fp.version.as_deref().filter(|v| !v.is_empty()) {
+            Some(ver) => format!("SpacewarFpWbdi {ver}"),
+            None => "SpacewarFpWbdi".to_owned(),
+        };
+        self.add(id, group, title, Status::Pass, format!("OK / {drv} / WbioSrvc・FOD オーバーレイ動作中"));
     }
 }
 
@@ -1183,21 +1418,35 @@ pub fn healthy_example(offline: bool) -> serde_json::Value {
     let devices: Vec<_> = DISABLED_DEVICES
         .iter()
         .map(|(id, _, instance)| {
-            json!({ "id": id, "present": true, "instances": [{ "id": instance, "config_flags": 1 }] })
+            // Online models DSDT v35+/v36 with ADSP enabled; offline cannot verify live ADSP status.
+            let flags = u32::from(offline || *id != "QCOM0A1B");
+            json!({ "id": id, "present": true, "instances": [{ "id": instance, "config_flags": flags }] })
         })
         .collect();
     let subsystem = |id| json!({ "id": id, "instance": "2&daba3ff&0", "missing": [] });
     let pnp: Vec<_> = PNP
         .iter()
         .map(|(key, title, pattern)| {
-            json!({
-                "key": key,
-                "id": pattern.replace('*', "0"),
-                "status": "OK",
-                "problem": "CM_PROB_NONE",
-                "name": title,
-                "version": if *key == "epinephrine" { "20.0.0.181" } else { "1.0.0.0" },
-            })
+            // Modern DSDT (v36 + SPI FT3680) has no TSCP device (ACPI\QCOM0AF0\0).
+            if *key == "tscp" {
+                json!({
+                    "key": key,
+                    "id": null,
+                    "status": null,
+                    "problem": null,
+                    "name": null,
+                    "version": null,
+                })
+            } else {
+                json!({
+                    "key": key,
+                    "id": pattern.replace('*', "0"),
+                    "status": "OK",
+                    "problem": "CM_PROB_NONE",
+                    "name": title,
+                    "version": if *key == "epinephrine" { "20.0.0.181" } else { "1.0.0.0" },
+                })
+            }
         })
         .collect();
     let mut facts = json!({
@@ -1252,7 +1501,32 @@ pub fn healthy_example(offline: bool) -> serde_json::Value {
             }],
         });
     } else {
-        facts["online"] = json!({ "cpus": 8, "pnp": pnp });
+        facts["online"] = json!({
+            "cpus": 8,
+            "pnp": pnp,
+            "adsp": {
+                "status": "OK",
+                "problem": "CM_PROB_NONE",
+                "name": "Qualcomm(R) Audio DSP Subsystem Device",
+            },
+            "qup": [
+                { "service": "EpiI2c", "ok_count": 1, "disabled_count": 0, "fault_count": 0, "version": "1.0.0.7" },
+                { "service": "EpiI2cSpb", "ok_count": 2, "disabled_count": 3, "fault_count": 0, "version": "1.0.0.5" },
+                { "service": "EpiUart", "ok_count": 1, "disabled_count": 0, "fault_count": 0, "version": "1.0.0.9" },
+                { "service": "EpiGpi", "ok_count": 1, "disabled_count": 0, "fault_count": 0, "version": "1.0.0.5" },
+                { "service": "EpiSpi", "ok_count": 1, "disabled_count": 0, "fault_count": 0, "version": "1.0.0.6" },
+            ],
+            "fingerprint": {
+                "present": true,
+                "status": "OK",
+                "problem": "CM_PROB_NONE",
+                "name": "Spacewar Fingerprint Sensor (WBDI)",
+                "version": "1.0.0.3",
+                "engine_adapter": true,
+                "wbio_srvc": "Running",
+                "fod_overlay": "Running",
+            },
+        });
     }
     facts
 }

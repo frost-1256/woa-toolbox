@@ -229,7 +229,12 @@ fn offline_diagnosis_repair_and_second_diagnosis() {
         ]
         .into(),
     };
-    let ops = doctor::repair_ops(&facts, &report, &report.recommended(), Some(&config)).unwrap();
+    // ADSP (QCOM0A1B) is opt-in so modern DSDT v35+ users are not forced to disable it; select it explicitly
+    // here to also exercise creating a missing device key.
+    assert!(!report.recommended().iter().any(|id| id == "disable_QCOM0A1B"));
+    let mut selected = report.recommended();
+    selected.push("disable_QCOM0A1B".into());
+    let ops = doctor::repair_ops(&facts, &report, &selected, Some(&config)).unwrap();
     let applied = lab.apply(&facts.control_set, &ops);
     assert_eq!(applied.error, "");
     assert_eq!(applied.done.iter().filter(|l| l.starts_with("backup: ")).count(), 3, "SYSTEM, SAM and BCD");
@@ -314,6 +319,74 @@ fn absent_qci2c_passes_and_repair_does_not_create_service_key() {
     assert_eq!(lab.apply(&facts.control_set, &ops).error, "");
     assert_eq!(lab.value("WOA_TB_SYS\\ControlSet001\\Services\\qci2c", "Start"), "4");
     assert_eq!(doctor::evaluate(&lab.collect(), &lab.target).check("service_qci2c").unwrap().status, Status::Pass);
+}
+
+#[test]
+fn online_collect_script_reads_adsp_qup_and_fingerprint() {
+    let lab = Lab::new("online_oss", WinTarget::Local);
+    let _: Value = lab.run(
+        Script::Collect,
+        Some(
+            "$k = $Hklm.CreateSubKey('SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM0A1B\\2&daba3ff&0'); \
+             $k.SetValue('ConfigFlags', 0, 'DWord'); $k.Dispose(); '{}'",
+        ),
+        json!({}),
+    );
+    let mock = r#"
+function Get-CimInstance($ClassName) { [pscustomobject]@{ NumberOfLogicalProcessors = 8 } }
+function Get-PnpDevice {
+    @(
+        [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A1B\2&daba3ff&0'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'Qualcomm(R) Audio DSP Subsystem Device'; Service = 'qcadsp' }
+        [pscustomobject]@{ InstanceId = 'ACPI\VEN_AKAT&DEV_0001\0'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'Akatsuki Epinephrine'; Service = 'Epinephrine' }
+        [pscustomobject]@{ InstanceId = 'ACPI\FTSX3680\0'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'FT3680 Touch'; Service = 'FT3680Touch' }
+        [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A6B\0'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'Bluetooth UART'; Service = 'EpiUart' }
+        [pscustomobject]@{ InstanceId = 'WPSS\VEN_QCOM&DEV_0A28\0'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'WCN6750'; Service = 'qcwlan' }
+        [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A10\1'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'EpiI2c'; Service = 'EpiI2c' }
+        [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A10\2'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'EpiI2cSpb 2'; Service = 'EpiI2cSpb' }
+        [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A10\A'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'EpiI2cSpb A'; Service = 'EpiI2cSpb' }
+        [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A10\4'; Status = 'Error'; Problem = 'CM_PROB_DISABLED'; FriendlyName = 'EpiI2cSpb 4'; Service = 'EpiI2cSpb' }
+        [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A10\9'; Status = 'Error'; Problem = 'CM_PROB_DISABLED'; FriendlyName = 'EpiI2cSpb 9'; Service = 'EpiI2cSpb' }
+        [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A10\B'; Status = 'Error'; Problem = 'CM_PROB_DISABLED'; FriendlyName = 'EpiI2cSpb B'; Service = 'EpiI2cSpb' }
+        [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A10\5'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'EpiGpi'; Service = 'EpiGpi' }
+        [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A10\6'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'EpiSpi'; Service = 'EpiSpi' }
+        [pscustomobject]@{ InstanceId = 'ROOT\BIOMETRIC\0000'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'Spacewar Fingerprint'; Service = 'SpacewarFpWbdi' }
+    )
+}
+function Get-PnpDeviceProperty($InstanceId, $KeyName) {
+    $ver = switch -Wildcard ($InstanceId) {
+        'ACPI\VEN_AKAT*' { '20.0.0.181' }
+        'ACPI\QCOM0A10\1' { '1.0.0.7' }
+        'ACPI\QCOM0A10\2' { '1.0.0.5' }
+        'ACPI\QCOM0A6B\*' { '1.0.0.9' }
+        'ACPI\QCOM0A10\5' { '1.0.0.5' }
+        'ACPI\QCOM0A10\6' { '1.0.0.6' }
+        'ROOT\BIOMETRIC\0000' { '1.0.0.3' }
+        default { '1.0.0.0' }
+    }
+    [pscustomobject]@{ Data = $ver }
+}
+function Get-Service($Name) {
+    if ($Name -in 'WbioSrvc', 'SpacewarFodOverlay') { [pscustomobject]@{ Status = 'Running' } }
+}
+function Test-Path($Path) { $Path -like '*SpacewarEngineAdapter.dll' }
+"#;
+    let body = format!("{mock}\n{}", Script::Collect.source().strip_prefix(COMMON).unwrap());
+    let facts: Snapshot = lab.run(Script::Collect, Some(&body), doctor::collect_params());
+    let online = facts.online.as_ref().expect("online facts");
+    assert_eq!(online.adsp.as_ref().unwrap().status.as_deref(), Some("OK"));
+    let spb = online.qup.iter().find(|q| q.service == "EpiI2cSpb").unwrap();
+    assert_eq!((spb.ok_count, spb.disabled_count, spb.fault_count), (2, 3, 0));
+    assert_eq!(spb.version.as_deref(), Some("1.0.0.5"));
+    let fp = online.fingerprint.as_ref().unwrap();
+    assert!(fp.present && fp.engine_adapter);
+    assert_eq!(fp.version.as_deref(), Some("1.0.0.3"));
+    assert_eq!((fp.wbio_srvc.as_deref(), fp.fod_overlay.as_deref()), (Some("Running"), Some("Running")));
+
+    let report = doctor::evaluate(&facts, &WinTarget::Local);
+    assert_eq!(report.check("disable_QCOM0A1B").unwrap().status, Status::Pass);
+    assert_eq!(report.check("tscp").unwrap().status, Status::Skip);
+    assert_eq!(report.check("qup_oss").unwrap().status, Status::Pass);
+    assert_eq!(report.check("fingerprint").unwrap().status, Status::Pass);
 }
 
 #[test]
