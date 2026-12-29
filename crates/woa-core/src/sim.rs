@@ -43,6 +43,9 @@ struct State {
     /// `/tmp/woa_chunk.bin` on the phone.
     chunk: Vec<u8>,
     mass_storage: bool,
+    offline_gadget_disks: u32,
+    offline_gadget_disk: Option<u32>,
+    elevated: bool,
     letters: Value,
     /// Facts for the doctor and for the driver page.
     doctor: Value,
@@ -61,6 +64,9 @@ impl SimPhone {
             blocks: HashMap::new(),
             chunk: Vec::new(),
             mass_storage: false,
+            offline_gadget_disks: 0,
+            offline_gadget_disk: None,
+            elevated: true,
             letters: json!(["R", null]),
             doctor: doctor::healthy_example(true),
             driver: epinephrine::healthy_example(true),
@@ -150,6 +156,20 @@ impl SimPhone {
 
     pub fn mode(&self) -> Option<DeviceMode> {
         self.lock().mode
+    }
+
+    pub fn set_mass_storage(&self, on: bool) {
+        self.lock().mass_storage = on;
+    }
+
+    pub fn set_offline_gadget(&self, count: u32, disk_number: Option<u32>) {
+        let mut state = self.lock();
+        state.offline_gadget_disks = count;
+        state.offline_gadget_disk = disk_number;
+    }
+
+    pub fn set_elevated(&self, elevated: bool) {
+        self.lock().elevated = elevated;
     }
 
     /// Changes one byte on the disk.
@@ -310,6 +330,24 @@ impl State {
             "epinephrine.ps1" => Ok(self.driver.clone()),
             "apply.ps1" => Ok(self.apply(&params)),
             "config_backup.ps1" => Ok(config_files(&params)),
+            "volumes.ps1" if params["online_disk"].is_u64() => {
+                let wanted = params["online_disk"].as_u64().unwrap() as u32;
+                if self.offline_gadget_disks == 1 && self.offline_gadget_disk == Some(wanted) {
+                    self.offline_gadget_disks = 0;
+                    self.offline_gadget_disk = None;
+                    Ok(json!(true))
+                } else {
+                    Err("Offline USB Gadget state changed. Refresh disks.".to_owned())
+                }
+            }
+            "volumes.ps1" if self.offline_gadget_disks > 0 => Ok(json!({
+                "gadget": null,
+                "gadget_disks": 0,
+                "offline_gadget_disks": self.offline_gadget_disks,
+                "offline_gadget_disk": if self.offline_gadget_disks == 1 { self.offline_gadget_disk } else { None },
+                "esp_without_letter": 0,
+                "volumes": [],
+            })),
             "volumes.ps1" if self.mass_storage => {
                 let raw: Vec<u8> = (0..3).flat_map(|lba| self.read(lba)).collect();
                 let disk=GptTable::parse_primary(&raw,SECTOR).ok().and_then(|table|{
@@ -326,15 +364,16 @@ impl State {
                     }
                 } else {
                     Ok(
-                        json!({"gadget_disks":1,"esp_without_letter":u32::from(self.letters[1].is_null()),"gadget":disk,"volumes":[]}),
+                        json!({"gadget_disks":1,"offline_gadget_disks":0,"offline_gadget_disk":null,"esp_without_letter":u32::from(self.letters[1].is_null()),"gadget":disk,"volumes":[]}),
                     )
                 }
             }
-            "volumes.ps1" => Ok(json!({ "gadget_disks": 1, "esp_without_letter": 0, "volumes": [
+            "volumes.ps1" => Ok(json!({ "gadget_disks": 1, "offline_gadget_disks": 0, "offline_gadget_disk": null, "esp_without_letter": 0, "volumes": [
                 { "letter": "R", "label": "Windows", "file_system": "NTFS", "size": 68_719_476_736_u64, "gadget": true, "windows": true, "esp": false },
                 { "letter": "Y", "label": "ESP", "file_system": "FAT32", "size": 1_073_741_824_u64, "gadget": true, "windows": false, "esp": true },
                 { "letter": "D", "label": "Data", "file_system": "NTFS", "size": 1_000_204_886_016_u64, "gadget": false, "windows": false, "esp": false },
             ]})),
+            "elevate.ps1" => Ok(json!(true)),
             other => Err(format!("unknown script {other}")),
         };
         CommandOutput::ok(winrm::encode_reply(reply.as_ref().map_err(String::as_str)))
@@ -479,7 +518,11 @@ impl CommandRunner for SimPhone {
             "adb" => state.adb(&args, sink)?,
             "fastboot" => state.fastboot(&args),
             "powershell" => state.powershell(spec),
-            "whoami" => CommandOutput::ok("Mandatory Label\\High Mandatory Level  S-1-16-12288\n"),
+            "whoami" => CommandOutput::ok(if state.elevated {
+                "Mandatory Label\\High Mandatory Level  S-1-16-12288\n"
+            } else {
+                "Mandatory Label\\Medium Mandatory Level  S-1-16-8192\n"
+            }),
             other => return Err(Error::Io(format!("{other} は模擬環境にありません"))),
         };
         sink(&output.stdout)?;

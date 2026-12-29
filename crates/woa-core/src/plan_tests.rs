@@ -169,3 +169,54 @@ fn windows_installation_refuses_an_existing_windows() {
     let own = crate::guard::host_system_drive().to_string();
     assert!(InstallRequest::new(&own, "Y", &wim, 1).is_err());
 }
+
+#[test]
+fn online_gadget_requires_single_offline_disk_and_recovery_if_bound() {
+    use crate::winrm::Volumes;
+
+    let ok_volumes = Volumes {
+        offline_gadget_disks: 1,
+        offline_gadget_disk: Some(2),
+        ..Default::default()
+    };
+    let dev = device(DeviceMode::Recovery);
+    let plan = online_gadget(Some(&dev), &ok_volumes).unwrap();
+    assert_eq!(plan.risk, Risk::Medium);
+    assert_eq!(plan.binding.serial.as_deref(), Some(SERIAL));
+    assert_eq!(plan.binding.mode, Some(DeviceMode::Recovery));
+    assert!(plan.steps[0].commands.iter().any(|c| c == "Set-Disk -Number 2 -IsOffline $false"));
+
+    // Works without a bound phone too (e.g., Doctor offline scan without ADB).
+    let unbound = online_gadget(None, &ok_volumes).unwrap();
+    assert!(unbound.binding.serial.is_none());
+    assert!(unbound.binding.windows.as_deref().unwrap().contains("ディスク 2"));
+
+    // Rejects non-Recovery phone modes.
+    for mode in [DeviceMode::Android, DeviceMode::Fastboot, DeviceMode::Unauthorized] {
+        assert!(online_gadget(Some(&device(mode)), &ok_volumes).is_err(), "{mode}");
+    }
+
+    // Rejects 0 offline disks, >1 offline disks, missing disk number, or already-online disks.
+    assert!(online_gadget(Some(&dev), &Volumes::default()).is_err());
+    assert!(
+        online_gadget(
+            Some(&dev),
+            &Volumes { offline_gadget_disks: 2, offline_gadget_disk: None, ..Default::default() }
+        )
+        .is_err()
+    );
+    assert!(
+        online_gadget(
+            Some(&dev),
+            &Volumes { offline_gadget_disks: 1, offline_gadget_disk: None, ..Default::default() }
+        )
+        .is_err()
+    );
+    assert!(
+        online_gadget(
+            Some(&dev),
+            &Volumes { gadget_disks: 1, offline_gadget_disks: 1, offline_gadget_disk: Some(2), ..Default::default() }
+        )
+        .is_err()
+    );
+}

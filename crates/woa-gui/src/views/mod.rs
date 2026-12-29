@@ -406,6 +406,38 @@ fn disk_controls(app: &mut App, ui: &mut Ui) {
             weak(ui, format!("WIN {win}:   ESP {esp}:"));
             return;
         }
+        if volumes.gadget_disks == 0 && volumes.offline_gadget_disks > 0 {
+            if volumes.offline_gadget_disks == 1 {
+                let mut online = false;
+                let mut elevate = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("USB Gadget はオフラインです");
+                    match app.elevated {
+                        Some(true) => {
+                            if button(ui, !app.is_running(Task::Volumes), "ディスクをオンライン化").clicked() {
+                                online = true;
+                            }
+                        }
+                        Some(false) => {
+                            weak(ui, "オンライン化には管理者権限が必要です");
+                            if task_button(app, ui, Task::Elevate, "管理者として再起動", false) {
+                                elevate = true;
+                            }
+                        }
+                        None => {}
+                    }
+                });
+                let plan = online.then(|| woa_core::plan::online_gadget(app.device(), volumes));
+                if let Some(plan) = plan {
+                    app.propose(plan);
+                } else if elevate {
+                    app.restart_elevated();
+                }
+            } else {
+                weak(ui, "オフラインの USB Gadget が複数接続されています");
+            }
+            return;
+        }
         weak(
             ui,
             match volumes.gadget_disks {

@@ -369,3 +369,35 @@ fn windows_installation_stops_before_writing_when_something_is_wrong() {
     assert!(result.unwrap_err().to_string().contains("ARM64"));
     assert!(!calls.iter().any(|c| c.contains("/Apply-Image")));
 }
+
+#[test]
+fn offline_gadget_is_brought_online_with_safety_checks() {
+    let bench = Bench::new(SimPhone::woa());
+    bench.sim.set_mass_storage(true);
+    bench.sim.set_offline_gadget(1, Some(3));
+    let shell = PowerShell::new(bench.sim.clone());
+
+    let before = crate::winrm::Volumes::read(&shell).unwrap();
+    assert_eq!((before.gadget_disks, before.offline_gadget_disks, before.offline_gadget_disk), (0, 1, Some(3)));
+    assert!(before.gadget.is_none());
+
+    // Stops with Stale if the phone turns off Mass Storage or leaves Recovery before execution.
+    let stale_plan = plan::online_gadget(Some(&bench.device()), &before).unwrap();
+    bench.sim.set_mass_storage(false);
+    assert!(matches!(bench.run(stale_plan), Err(Error::Stale(_))));
+    bench.sim.set_mass_storage(true);
+
+    let stale_mode = plan::online_gadget(Some(&bench.device()), &before).unwrap();
+    bench.sim.set_mode(Some(DeviceMode::Android));
+    assert!(matches!(bench.run(stale_mode), Err(Error::Stale(_))));
+    bench.sim.set_mode(Some(DeviceMode::Recovery));
+
+    // Succeeds when Recovery + Mass Storage + offline disk match.
+    let plan = plan::online_gadget(Some(&bench.device()), &before).unwrap();
+    let outcome = bench.run(plan).unwrap();
+    assert!(outcome.lines[0].contains("ディスク 3"), "{:?}", outcome.lines);
+
+    let after = crate::winrm::Volumes::read(&shell).unwrap();
+    assert_eq!((after.gadget_disks, after.offline_gadget_disks, after.offline_gadget_disk), (1, 0, None));
+    assert!(after.gadget.is_some());
+}

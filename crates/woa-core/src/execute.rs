@@ -146,6 +146,18 @@ impl Executor {
                 disk.change(&self.shell(), desired)?;
                 Ok(Outcome::line("ドライブ文字を変更しました"))
             }
+            Action::OnlineGadget { disk_number } => {
+                if binding.serial.is_some() {
+                    let phone = self.phone(binding)?;
+                    if !matches!(phone.mass_storage()?, crate::device::MassStorage::On(ref path) if path == "/dev/block/sda")
+                    {
+                        return Err(Error::stale("Recovery USB Gadget の構成が変わりました"));
+                    }
+                }
+                report(Progress::note(format!("ディスク {disk_number} をオンラインにしています")));
+                crate::winrm::Volumes::bring_online(&self.shell(), disk_number)?;
+                Ok(Outcome::line(format!("USB Gadget（ディスク {disk_number}）をオンラインにしました")))
+            }
             Action::MassStorage => {
                 let phone = self.phone(binding)?;
                 report(Progress::note("Mass Storage を有効にしています"));

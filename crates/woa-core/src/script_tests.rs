@@ -383,3 +383,89 @@ function Remove-PartitionAccessPath($InputObject,$AccessPath) { throw 'Unexpecte
         assert_eq!(result.is_ok(), allowed, "{result:?}");
     }
 }
+
+#[test]
+fn offline_gadget_detection_and_online_guards() {
+    let mock = r#"
+$script:disks = @($P.mock_disks | ForEach-Object {
+    [pscustomobject]@{
+        Number = [int]$_.number
+        BusType = [string]$_.bus
+        FriendlyName = [string]$_.name
+        PartitionStyle = [string]$_.style
+        IsBoot = [bool]$_.boot
+        IsSystem = [bool]$_.system
+        IsOffline = [bool]$_.offline
+        IsReadOnly = [bool]$_.readonly
+        Guid = $_.guid
+    }
+})
+function Get-Disk { $script:disks }
+function Get-Partition { param($DiskNumber) @() }
+function Update-HostStorageCache { }
+function Set-Disk {
+    param([int]$Number, [bool]$IsOffline)
+    $d = @($script:disks | Where-Object { $_.Number -eq $Number })[0]
+    if (-not $d) { throw "No disk $Number" }
+    if ($d.BusType -ne 'USB' -or $d.IsBoot -or $d.IsSystem) { throw 'Unsafe Set-Disk' }
+    $d.IsOffline = $IsOffline
+    $d.PartitionStyle = 'GPT'
+    $d.Guid = '11111111-1111-1111-1111-111111111111'
+}
+"#;
+    let source = format!("{COMMON}\n{mock}\n{}", include_str!("../assets/ps/volumes.ps1"));
+    let shell = PowerShell::new(Arc::new(RealRunner::new(Arc::new(AuditLog::new()))));
+    let disk = |number: u32, bus: &str, name: &str, style: &str, boot: bool, system: bool, offline: bool| {
+        json!({
+            "number": number,
+            "bus": bus,
+            "name": name,
+            "style": style,
+            "boot": boot,
+            "system": system,
+            "offline": offline,
+            "readonly": false,
+            "guid": null,
+        })
+    };
+
+    // Offline USB File-Stor Gadget with RAW partition style and null GUID is detected.
+    let single = vec![
+        disk(0, "NVMe", "Samsung SSD", "GPT", true, true, false),
+        disk(4, "USB", "Linux File-Stor Gadget USB Device", "RAW", false, false, true),
+    ];
+    let scan: Volumes =
+        shell.run_source(&WinTarget::Local, Script::Volumes, &source, json!({ "mock_disks": single })).unwrap();
+    assert_eq!((scan.gadget_disks, scan.offline_gadget_disks, scan.offline_gadget_disk), (0, 1, Some(4)));
+    assert!(scan.gadget.is_none());
+
+    // Multiple offline gadgets are reported without selecting a single disk number.
+    let multi = vec![
+        disk(4, "USB", "Linux File-Stor Gadget USB Device", "RAW", false, false, true),
+        disk(5, "USB", "File-Stor Gadget", "GPT", false, false, true),
+    ];
+    let scan: Volumes =
+        shell.run_source(&WinTarget::Local, Script::Volumes, &source, json!({ "mock_disks": multi })).unwrap();
+    assert_eq!((scan.gadget_disks, scan.offline_gadget_disks, scan.offline_gadget_disk), (0, 2, None));
+
+    // Bringing online succeeds ONLY when one matching, safe offline USB Gadget exists.
+    let cases = [
+        ("ok", vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "RAW", false, false, true)], 4, true),
+        ("wrong_number", vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "RAW", false, false, true)], 5, false),
+        ("nvme_bus", vec![disk(4, "NVMe", "Linux File-Stor Gadget USB Device", "RAW", false, false, true)], 4, false),
+        ("wrong_name", vec![disk(4, "USB", "Generic USB Flash Disk", "RAW", false, false, true)], 4, false),
+        ("boot_disk", vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "RAW", true, false, true)], 4, false),
+        ("system_disk", vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "RAW", false, true, true)], 4, false),
+        ("already_online", vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "GPT", false, false, false)], 4, false),
+        ("multiple_offline", multi, 4, false),
+    ];
+    for (label, disks, target, allowed) in cases {
+        let result = shell.run_source::<bool>(
+            &WinTarget::Local,
+            Script::Volumes,
+            &source,
+            json!({ "mock_disks": disks, "online_disk": target }),
+        );
+        assert_eq!(result.is_ok(), allowed, "{label}: {result:?}");
+    }
+}

@@ -213,7 +213,7 @@ fn actions(app: &App, ui: &mut Ui, act: &mut Option<Act>) {
     });
 }
 
-fn environment(app: &App, ui: &mut Ui) {
+fn environment(app: &mut App, ui: &mut Ui) {
     section(ui, "接続・環境");
     let tool = |ok: bool| if ok { "利用可能" } else { "未検出" };
     let windows = match (&app.doctor, app.target_kind) {
@@ -236,4 +236,17 @@ fn environment(app: &App, ui: &mut Ui) {
             ("管理者権限", admin.to_owned()),
         ],
     );
+    if app.elevated == Some(false) {
+        let shown_in_disk = matches!(app.phone.as_ref().map(|i| &i.mass_storage), Some(MassStorage::On(_)))
+            && app.volumes.as_ref().is_some_and(|v| {
+                v.gadget.is_none() && v.gadget_disks == 0 && v.offline_gadget_disks == 1
+            });
+        if !shown_in_disk {
+            ui.add_space(4.0);
+            if super::task_button(app, ui, Task::Elevate, "管理者として再起動", false) {
+                app.restart_elevated();
+            }
+        }
+        task_error(app, ui, Task::Elevate);
+    }
 }

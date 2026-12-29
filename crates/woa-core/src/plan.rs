@@ -78,6 +78,7 @@ pub(crate) enum Action {
     Reboot { from: DeviceMode, target: RebootTarget },
     MassStorage,
     Letters { disk: Box<crate::winrm::GadgetDisk>, desired: [Option<char>; 2] },
+    OnlineGadget { disk_number: u32 },
     Boot { sha256: String },
     Backup { partitions: Vec<String> },
     RestorePartition { backup: Backup, partition: String },
@@ -271,6 +272,38 @@ pub fn gadget_letters(
         "USB Gadget GPT {} ・ ドライブ文字のみ変更。取り外し前に Windows で安全に取り外してください。",
         disk.disk
     )))
+}
+
+pub fn online_gadget(device: Option<&Device>, volumes: &crate::winrm::Volumes) -> Result<OperationPlan> {
+    if let Some(device) = device {
+        require_mode(device, DeviceMode::Recovery)?;
+    }
+    if volumes.gadget.is_some() || volumes.gadget_disks != 0 {
+        return Err(Error::invalid("USB Gadget はすでにオンラインです"));
+    }
+    if volumes.offline_gadget_disks == 0 {
+        return Err(Error::blocked("オフラインの USB Gadget が検出されていません"));
+    }
+    if volumes.offline_gadget_disks > 1 {
+        return Err(Error::blocked("オフラインの USB Gadget が複数接続されています"));
+    }
+    let disk_number = volumes
+        .offline_gadget_disk
+        .ok_or_else(|| Error::blocked("オフラインの USB Gadget のディスク番号を特定できません"))?;
+    let mut binding = device.map(|d| phone_binding(d, None)).unwrap_or_default();
+    binding.windows = Some(format!("USB Gadget ディスク {disk_number}"));
+    Ok(OperationPlan::new(
+        "USB Gadget をオンライン化",
+        Risk::Medium,
+        binding,
+        vec![Step::new(
+            format!("USB Gadget（ディスク {disk_number}）をオンラインにする"),
+            vec![format!("Set-Disk -Number {disk_number} -IsOffline $false")],
+        )],
+        Action::OnlineGadget { disk_number },
+    )
+    .warn("対象が USB File-Stor Gadget かつ非システム・非ブートディスクであることを再確認してオンライン化します。")
+    .warn("オンライン化後、Windows が「フォーマットしますか？」と表示しても必ずキャンセルしてください。"))
 }
 pub fn mass_storage(device: &Device) -> Result<OperationPlan> {
     require_mode(device, DeviceMode::Recovery)?;

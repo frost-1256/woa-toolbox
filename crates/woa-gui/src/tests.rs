@@ -405,3 +405,72 @@ fn letters_require_unique_matching_device() {
     v.gadget.as_mut().unwrap().win.clear();
     assert!(make(&v, false).is_err());
 }
+
+#[test]
+fn offline_gadget_elevated_can_be_brought_online_and_refreshes_controls() {
+    let sim = SimPhone::woa();
+    sim.set_mass_storage(true);
+    sim.set_offline_gadget(1, Some(2));
+    let mut b = Bench::new(sim).ready();
+    b.wait("offline volumes", |b| b.app.volumes.as_ref().is_some_and(|v| v.offline_gadget_disks == 1));
+    assert!(b.shows("USB Gadget はオフラインです"), "{}", b.text());
+    assert!(b.shows("ディスクをオンライン化"), "{}", b.text());
+    assert!(!b.shows("USB Gadget 未検出"), "{}", b.text());
+
+    b.click("ディスクをオンライン化");
+    assert!(b.app.plan.is_some());
+    assert!(b.shows("Set-Disk -Number 2 -IsOffline $false"), "{}", b.text());
+    assert!(b.shows("リスク 中"), "{}", b.text());
+
+    b.click("確認して実行");
+    b.wait("online result", |b| b.app.result.is_some());
+    assert!(b.shows("完了"), "{}", b.text());
+    b.click("閉じる");
+    b.wait("online mount controls", |b| b.shows("WIN / ESP をマウント"));
+    assert!(!b.shows("USB Gadget はオフラインです"), "{}", b.text());
+}
+
+#[test]
+fn offline_gadget_non_elevated_and_multiple_offline_states() {
+    let sim = SimPhone::woa();
+    sim.set_mass_storage(true);
+    sim.set_offline_gadget(1, Some(2));
+    sim.set_elevated(false);
+    let mut b = Bench::new(sim).ready();
+    b.wait("offline non-elevated", |b| {
+        b.app.elevated == Some(false) && b.app.volumes.as_ref().is_some_and(|v| v.offline_gadget_disks == 1)
+    });
+    assert!(b.shows("USB Gadget はオフラインです"), "{}", b.text());
+    assert!(b.shows("オンライン化には管理者権限が必要です"), "{}", b.text());
+    assert!(!b.shows("ディスクをオンライン化"), "{}", b.text());
+    assert!(!b.shows("USB Gadget 未検出"), "{}", b.text());
+    // Home tab must show a single elevation button (no duplicate between disk_controls and environment).
+    let elevate_buttons = b.texts.iter().filter(|(t, _)| t == "管理者として再起動").count();
+    assert_eq!(elevate_buttons, 1, "expected 1 elevate button on Home:\n{}", b.text());
+
+    // Narrow phone screen layout must not overflow in Home or Doctor view.
+    for view in [View::Dashboard, View::Doctor] {
+        b.app.view = view;
+        b.size = vec2(420.0, 6000.0);
+        b.frame(Vec::new());
+        b.frame(Vec::new());
+        for (text, rect) in &b.texts {
+            assert!(rect.right() <= 421.0, "{view:?} overflow: {text:?} ends at {}", rect.right());
+        }
+    }
+
+    // Clicking elevate invokes elevate.ps1.
+    b.app.view = View::Dashboard;
+    b.size = WIDE;
+    b.frame(Vec::new());
+    b.click("管理者として再起動");
+    b.wait("elevate script", |b| b.sim.calls().iter().any(|c| c.contains("elevate.ps1")));
+
+    // Multiple offline gadgets show the dedicated message and no online button.
+    b.sim.set_offline_gadget(2, None);
+    b.app.find_volumes();
+    b.wait("multiple offline", |b| b.app.volumes.as_ref().is_some_and(|v| v.offline_gadget_disks == 2));
+    assert!(b.shows("オフラインの USB Gadget が複数接続されています"), "{}", b.text());
+    assert!(!b.shows("ディスクをオンライン化"), "{}", b.text());
+    assert!(!b.shows("USB Gadget 未検出"), "{}", b.text());
+}

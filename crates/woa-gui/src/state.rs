@@ -940,6 +940,9 @@ impl App {
         self.reload_backups();
         self.last_poll = None;
         self.phone_key = None;
+        if self.volumes.is_some() && (!self.polling || self.device().is_none()) {
+            self.find_volumes();
+        }
         if self.doctor.is_some() {
             self.run_doctor();
         }

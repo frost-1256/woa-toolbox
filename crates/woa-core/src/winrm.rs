@@ -318,6 +318,10 @@ pub struct Volumes {
     #[serde(default)]
     pub gadget: Option<GadgetDisk>,
     pub gadget_disks: u32,
+    #[serde(default)]
+    pub offline_gadget_disks: u32,
+    #[serde(default)]
+    pub offline_gadget_disk: Option<u32>,
     pub esp_without_letter: u32,
     pub volumes: Vec<Volume>,
 }
@@ -325,6 +329,11 @@ pub struct Volumes {
 impl Volumes {
     pub fn read(shell: &PowerShell) -> Result<Self> {
         shell.run(&WinTarget::Local, Script::Volumes, json!({}))
+    }
+
+    pub(crate) fn bring_online(shell: &PowerShell, disk_number: u32) -> Result<()> {
+        let _: bool = shell.run(&WinTarget::Local, Script::Volumes, json!({ "online_disk": disk_number }))?;
+        Ok(())
     }
 
     /// The Windows and ESP drives of the phone, only when there is exactly one candidate each.
@@ -438,6 +447,8 @@ mod tests {
         let mut list = Volumes {
             gadget_disks: 1,
             gadget: None,
+            offline_gadget_disks: 0,
+            offline_gadget_disk: None,
             esp_without_letter: 0,
             volumes: vec![
                 volume('R', true, true, false),
@@ -448,6 +459,31 @@ mod tests {
         assert_eq!(list.suggestion(), (Some('R'), Some('Y')));
         list.volumes.push(volume('S', true, true, false));
         assert_eq!(list.suggestion(), (None, Some('Y')));
+    }
+
+    #[test]
+    fn volumes_json_defaults_and_offline_fields() {
+        let legacy: Volumes = serde_json::from_value(json!({
+            "gadget": null,
+            "gadget_disks": 0,
+            "esp_without_letter": 0,
+            "volumes": [],
+        }))
+        .unwrap();
+        assert_eq!((legacy.offline_gadget_disks, legacy.offline_gadget_disk), (0, None));
+        assert_eq!(legacy.suggestion(), (None, None));
+
+        let offline: Volumes = serde_json::from_value(json!({
+            "gadget": null,
+            "gadget_disks": 0,
+            "offline_gadget_disks": 1,
+            "offline_gadget_disk": 3,
+            "esp_without_letter": 0,
+            "volumes": [],
+        }))
+        .unwrap();
+        assert_eq!((offline.offline_gadget_disks, offline.offline_gadget_disk), (1, Some(3)));
+        assert_eq!(offline.suggestion(), (None, None));
     }
 
     #[test]

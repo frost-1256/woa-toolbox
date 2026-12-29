@@ -6,6 +6,12 @@ function Get-Gadgets {
         !$_.IsOffline -and !$_.IsReadOnly -and $_.Guid
     }
 }
+function Get-OfflineGadgets {
+    Get-Disk | Where-Object {
+        $_.BusType -eq 'USB' -and $_.FriendlyName -match '^(Linux\s+)?File-Stor Gadget(\s+USB Device)?$' -and
+        $_.IsBoot -eq $false -and $_.IsSystem -eq $false -and $_.IsOffline -eq $true
+    }
+}
 function Get-Layout {
     $disks = @(Get-Gadgets)
     if ($disks.Count -ne 1) { return }
@@ -31,6 +37,26 @@ function Get-Layout {
         disk = ([guid]$disk.Guid).ToString(); win = ([guid]$win[0].Guid).ToString()
         esp = ([guid]$esp[0].Guid).ToString(); letters = $current; free = $free
     }}
+}
+if ($null -ne $P.online_disk) {
+    $offline = @(Get-OfflineGadgets)
+    if ($offline.Count -ne 1) {
+        throw 'Offline USB Gadget state changed. Refresh disks.'
+    }
+    $disk = $offline[0]
+    if ([int]$disk.Number -ne [int]$P.online_disk -or $disk.IsBoot -ne $false -or $disk.IsSystem -ne $false -or
+        $disk.BusType -ne 'USB' -or $disk.FriendlyName -notmatch '^(Linux\s+)?File-Stor Gadget(\s+USB Device)?$' -or
+        $disk.IsOffline -ne $true) {
+        throw 'Offline USB Gadget verification failed.'
+    }
+    Set-Disk -Number $disk.Number -IsOffline $false -ErrorAction Stop
+    try { Update-HostStorageCache -ErrorAction SilentlyContinue } catch { }
+    for ($i = 0; $i -lt 10; $i++) {
+        if (@(Get-Gadgets | Where-Object { $_.Number -eq $disk.Number }).Count -eq 1) { break }
+        Start-Sleep -Milliseconds 300
+    }
+    'true'
+    return
 }
 if ($P.expected) {
     $expected = $P.expected
@@ -58,6 +84,8 @@ if ($P.expected) {
 }
 $layout = Get-Layout
 $gadgets = @(Get-Gadgets | ForEach-Object { $_.Number })
+$offlineGadgets = @(Get-OfflineGadgets | ForEach-Object { [int]$_.Number })
+$offlineDisk = if ($offlineGadgets.Count -eq 1) { $offlineGadgets[0] } else { $null }
 $letters = @{}
 $unlettered = 0
 foreach ($part in @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { $gadgets -contains $_.DiskNumber })) {
@@ -79,4 +107,11 @@ $rows = @(foreach ($drive in [IO.DriveInfo]::GetDrives()) {
         esp = ([IO.Directory]::Exists("${letter}:\EFI") -and $drive.DriveFormat -like 'FAT*')
     }
 })
-ConvertTo-Json -InputObject ([ordered]@{ gadget = $layout.info; gadget_disks = $gadgets.Count; esp_without_letter = $unlettered; volumes = $rows }) -Depth 4 -Compress
+ConvertTo-Json -InputObject ([ordered]@{
+    gadget = $layout.info
+    gadget_disks = $gadgets.Count
+    offline_gadget_disks = $offlineGadgets.Count
+    offline_gadget_disk = $offlineDisk
+    esp_without_letter = $unlettered
+    volumes = $rows
+}) -Depth 4 -Compress
