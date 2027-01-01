@@ -207,11 +207,7 @@ fn windows_installation_refuses_an_existing_windows() {
 fn online_gadget_requires_single_offline_disk_and_recovery_if_bound() {
     use crate::winrm::Volumes;
 
-    let ok_volumes = Volumes {
-        offline_gadget_disks: 1,
-        offline_gadget_disk: Some(2),
-        ..Default::default()
-    };
+    let ok_volumes = Volumes { offline_gadget_disks: 1, offline_gadget_disk: Some(2), ..Default::default() };
     let dev = device(DeviceMode::Recovery);
     let plan = online_gadget(Some(&dev), &ok_volumes).unwrap();
     assert_eq!(plan.risk, Risk::Medium);

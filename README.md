@@ -1,6 +1,20 @@
 # WoA Toolbox
 
-Nothing Phone (1)（spacewar / SM7325）で動く Windows on ARM を診断・修復・復旧するデスクトップアプリです。Rust と egui で書いています。設計と安全の考え方は [DESIGN.md](DESIGN.md) を読んでください。
+Qualcomm Windows on ARM 端末を診断・修復・復旧するデスクトップアプリです。Windows ではネイティブ **WinUI 3 (.NET 10 / Windows App SDK 1.8)** フロントエンド + Rust コア（`woa-core` / `woa-bridge`）で動作し、Linux では既存の `egui`（`woa-gui`）フロントエンドも引き続き利用できます。設計と安全の考え方は [DESIGN.md](DESIGN.md) を読んでください。
+
+## 対応デバイス（デバイスプロファイル制）
+
+組み込みプロファイル（`crates/woa-core/profiles/*.json`）に加え、`%APPDATA%\woa-toolbox\profiles\*.json` に JSON を配置することで任意の WoA 端末を追加・上書きできます。
+
+| プロファイル ID | 対象モデル | 備考 |
+|---|---|---|
+| `spacewar-8-128` (`spacewar`) | Nothing Phone (1) — **RAM 8GB / UFS 128GB 専用** | 検証済みフル対応（Doctor 31 項目・Epinephrine・OSS QUPv3・指紋認証・UEFI） |
+| `spacewar-8-256` | Nothing Phone (1) — RAM 8GB / UFS 256GB | 256GB UFS バリアント用の別容量プロファイル |
+| `spacewar-12-256` | Nothing Phone (1) — RAM 12GB / UFS 256GB | 12GB RAM / 256GB UFS バリアント用の別容量プロファイル |
+| `vili` | Xiaomi 11T Pro (SM8350) | 汎用 WoA 診断・Akatsuki Epinephrine (`AKAT8350`)・OSS QUPv3・UEFI/GPT 管理 |
+| `generic-qcom-woa` | 汎用 Qualcomm WoA | 未知の Snapdragon WoA 端末向けフォールバック |
+
+Recovery で接続すると LUN 0 のディスク容量とセクタサイズも照合し、128GB モデル用プロファイルと 256GB 端末を取り違えた場合は警告を表示します。オンライン診断では利用可能 RAM も照合します。カスタムプロファイルの書き方は [docs/PROFILES.md](docs/PROFILES.md) を参照してください。
 
 ## できること
 
@@ -17,16 +31,28 @@ Nothing Phone (1)（spacewar / SM7325）で動く Windows on ARM を診断・修
 
 ## ビルド
 
-Rust 1.92 以降が必要です。
+### Windows（WinUI 3 + Rust コア・推奨）
+
+Rust 1.92 以降と .NET 10 SDK が必要です。
+
+```powershell
+cargo build -p woa-bridge --release
+dotnet build winui\WoaToolbox.WinUI\WoaToolbox.WinUI.csproj -c Release -r win-x64
+# ARM64 実機向け
+dotnet build winui\WoaToolbox.WinUI\WoaToolbox.WinUI.csproj -c Release -r win-arm64
+```
+
+### Rust ワークスペース（ブリッジ・MCP・egui 版）
 
 ```sh
 cargo build --workspace --release
 ```
 
-`target/release/` に次の 2 つができます（Linux では拡張子なし）。
+`target/release/` に次の 3 つができます（Linux では拡張子なし）。
 
-- `woa-toolbox-gui.exe` — デスクトップアプリ
-- `woa-toolbox-mcp.exe` — MCP サーバー
+- `woa-toolbox-bridge.exe` — WinUI 3 用 JSON-RPC 2.0 バックエンド
+- `woa-toolbox-gui.exe` — クロスプラットフォーム / Linux 用 egui デスクトップアプリ
+- `woa-toolbox-mcp.exe` — MCP サーバー（読み取り・計画作成のみ）
 
 ## 使う前に
 
@@ -41,7 +67,11 @@ cargo build --workspace --release
 
 ## 端末なしで試す
 
-```sh
+```powershell
+# WinUI 3 版デモモード（全画面スクリーンショット出力は --screenshot <フォルダ>）
+.\winui\WoaToolbox.WinUI\bin\Release\net10.0-windows10.0.22621.0\win-x64\WoaToolbox.exe --demo
+
+# egui 版デモモード
 cargo run -p woa-gui -- --demo
 ```
 
@@ -61,10 +91,11 @@ cargo run -p woa-gui -- --demo
 
 | ツール | 内容 |
 |---|---|
+| `list_profiles` | 組み込み＋カスタムのデバイスプロファイル一覧 |
 | `list_devices` / `get_device_status` | 端末の一覧と状態 |
 | `get_gpt_layout` | GPT の内容と CRC の検証結果 |
-| `run_doctor` | ドクターの診断 |
-| `get_epinephrine_status` | GPU ドライバーの状態とログ |
+| `run_doctor` | ドクターの診断（`profile` 指定可） |
+| `get_epinephrine_status` | GPU ドライバーの状態とログ（`profile` 指定可） |
 | `list_uefi_images` | UEFI ライブラリの一覧 |
 | `plan_repair` / `plan_fastboot_boot` / `plan_backup` | 操作計画の作成 |
 | `get_operation_log` | 最新セッションのログ |
@@ -73,9 +104,13 @@ cargo run -p woa-gui -- --demo
 
 ## テスト
 
-```sh
+```powershell
+# Rust ワークスペース（woa-core / woa-bridge / woa-gui / woa-mcp）
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+
+# WinUI 3 コア・ブリッジ往復・DesignMetrics コントラストテスト
+dotnet test winui\WoaToolbox.Core.Tests\WoaToolbox.Core.Tests.csproj
 ```
 
 テストは模擬の端末だけを使い、`adb` と `fastboot` は呼びません。Windows では、埋め込みの PowerShell スクリプトも `HKCU\Software` の使い捨てキーに対して実際に動かします。

@@ -13,6 +13,7 @@ use crate::device::{Device, DeviceMode, MASS_STORAGE_SCRIPT, Phone, RebootTarget
 use crate::doctor::{self, ConfigBackup, Report, Snapshot, SystemOp};
 use crate::epinephrine::{self, Change};
 use crate::gpt::{self, GptChange, GptPair, Layout, human_size};
+use crate::profile::DeviceProfile;
 use crate::uefi;
 use crate::winrm::WinTarget;
 use crate::wizard::InstallRequest;
@@ -75,19 +76,58 @@ impl Step {
 /// Everything the executor needs. The preview is made from the same data.
 #[derive(Debug, Clone)]
 pub(crate) enum Action {
-    Reboot { from: DeviceMode, target: RebootTarget },
+    Reboot {
+        from: DeviceMode,
+        target: RebootTarget,
+    },
     MassStorage,
-    Letters { disk: Box<crate::winrm::GadgetDisk>, desired: [Option<char>; 2] },
-    OnlineGadget { disk_number: u32 },
-    Boot { sha256: String },
-    Backup { partitions: Vec<String> },
-    RestorePartition { backup: Backup, partition: String },
-    RestoreTable { backup: Backup },
-    Repair { target: WinTarget, selected: Vec<String>, config: Option<ConfigBackup>, ops: Vec<SystemOp> },
-    ConfigBackup { target: WinTarget },
-    ConfigRestore { target: WinTarget, config: ConfigBackup, ops: Vec<SystemOp> },
-    Driver { target: WinTarget, change: Change, ops: Vec<SystemOp> },
-    ReturnToAndroid { backup: Backup, zip: PathBuf },
+    Letters {
+        disk: Box<crate::winrm::GadgetDisk>,
+        desired: [Option<char>; 2],
+    },
+    OnlineGadget {
+        disk_number: u32,
+    },
+    Boot {
+        sha256: String,
+    },
+    Backup {
+        partitions: Vec<String>,
+    },
+    RestorePartition {
+        backup: Backup,
+        partition: String,
+    },
+    RestoreTable {
+        backup: Backup,
+    },
+    Repair {
+        target: WinTarget,
+        selected: Vec<String>,
+        config: Option<ConfigBackup>,
+        ops: Vec<SystemOp>,
+        profile: Box<DeviceProfile>,
+    },
+    ConfigBackup {
+        target: WinTarget,
+        profile: Box<DeviceProfile>,
+    },
+    ConfigRestore {
+        target: WinTarget,
+        config: ConfigBackup,
+        ops: Vec<SystemOp>,
+        profile: Box<DeviceProfile>,
+    },
+    Driver {
+        target: WinTarget,
+        change: Change,
+        ops: Vec<SystemOp>,
+        profile: Box<DeviceProfile>,
+    },
+    ReturnToAndroid {
+        backup: Backup,
+        zip: PathBuf,
+    },
     InstallWindows(Box<InstallRequest>),
 }
 
@@ -306,6 +346,16 @@ pub fn online_gadget(device: Option<&Device>, volumes: &crate::winrm::Volumes) -
     .warn("オンライン化後、Windows が「フォーマットしますか？」と表示しても必ずキャンセルしてください。"))
 }
 pub fn mass_storage(device: &Device) -> Result<OperationPlan> {
+    mass_storage_with_profile(device, &DeviceProfile::spacewar())
+}
+
+pub fn mass_storage_with_profile(device: &Device, profile: &DeviceProfile) -> Result<OperationPlan> {
+    if !profile.storage.mass_storage_supported {
+        return Err(Error::blocked(format!(
+            "プロファイル「{}」では Recovery USB Mass Storage は無効です",
+            profile.display_name
+        )));
+    }
     require_mode(device, DeviceMode::Recovery)?;
     let script = MASS_STORAGE_SCRIPT
         .lines()
@@ -323,8 +373,8 @@ pub fn mass_storage(device: &Device) -> Result<OperationPlan> {
             Step::new(
                 "LUN と UDC を読み戻して確認する",
                 vec![
-                    "lun.0/file == /dev/block/sda".into(),
-                    "g1/UDC == a600000.dwc3".into(),
+                    format!("lun.0/file == /dev/block/{}", profile.storage.disk),
+                    format!("g1/UDC == {}", profile.storage.udc),
                 ],
             ),
         ],
@@ -336,6 +386,21 @@ pub fn mass_storage(device: &Device) -> Result<OperationPlan> {
 
 /// Starts an image from the library from RAM.
 pub fn fastboot_boot(device: &Device, entry: &uefi::Entry, path: &Path) -> Result<OperationPlan> {
+    fastboot_boot_with_profile(device, entry, path, &DeviceProfile::spacewar())
+}
+
+pub fn fastboot_boot_with_profile(
+    device: &Device,
+    entry: &uefi::Entry,
+    path: &Path,
+    profile: &DeviceProfile,
+) -> Result<OperationPlan> {
+    if !profile.uefi.fastboot_boot_supported {
+        return Err(Error::blocked(format!(
+            "プロファイル「{}」では fastboot boot (RAM 起動) はサポート対象外です",
+            profile.display_name
+        )));
+    }
     require_mode(device, DeviceMode::Fastboot)?;
     let path = path.to_str().ok_or_else(|| Error::invalid("イメージのパスを扱えません"))?;
     let command = preview_phone(device)?.boot_spec(path).preview();
@@ -349,12 +414,15 @@ pub fn fastboot_boot(device: &Device, entry: &uefi::Entry, path: &Path) -> Resul
         ],
         Action::Boot { sha256: entry.info.sha256.clone() },
     );
-    Ok(if entry.has_irm_fix() {
+    let needs_fix_tag = profile.uefi.required_fix_tag.as_deref().filter(|t| !t.is_empty());
+    let has_required_tag = needs_fix_tag.is_none_or(|tag| entry.tags.iter().any(|t| t == tag));
+    Ok(if has_required_tag {
         plan
     } else {
-        plan.warn(
-            "IRM 修正入りと確認できていないイメージです。8 コアのままだと、バグチェック 0x101 で止まることがあります",
-        )
+        let label = profile.uefi.required_fix_label.as_deref().unwrap_or("IRM 修正");
+        plan.warn(format!(
+            "{label}入りと確認できていないイメージです。8 コアのままだと、バグチェック 0x101 で止まることがあります"
+        ))
     })
 }
 
@@ -391,11 +459,22 @@ pub fn partition_backup(device: &Device, pair: &GptPair, partitions: &[String]) 
 }
 
 pub fn restore_partition(device: &Device, pair: &GptPair, saved: &Backup, partition: &str) -> Result<OperationPlan> {
+    restore_partition_with_profile(device, pair, saved, partition, &DeviceProfile::spacewar())
+}
+
+pub fn restore_partition_with_profile(
+    device: &Device,
+    pair: &GptPair,
+    saved: &Backup,
+    partition: &str,
+    profile: &DeviceProfile,
+) -> Result<OperationPlan> {
+    crate::guard::ensure_restorable_for(partition, profile)?;
     require_mode(device, DeviceMode::Recovery)?;
     let (window, file) = backup::check_partition_restore(&device.serial, pair, saved, partition)?;
     let phone = preview_phone(device)?;
     let write = phone.shell_spec(&crate::device::DeviceShell::write(&window)).preview();
-    let plan = OperationPlan::new(
+    let mut plan = OperationPlan::new(
         format!("パーティションを書き戻す: {partition}"),
         Risk::High,
         phone_binding(device, Some(pair)),
@@ -409,19 +488,35 @@ pub fn restore_partition(device: &Device, pair: &GptPair, saved: &Backup, partit
     )
     .warn(format!("{partition} の現在の内容は上書きされます。途中でケーブルを抜かないでください"))
     .typed(partition);
-    Ok(if saved.manifest.layout_fingerprint == pair.primary.fingerprint() {
-        plan
-    } else {
-        plan.warn("バックアップしたときとパーティション構成が違います。大きさは一致しています")
-    })
+    if saved.manifest.layout_fingerprint != pair.primary.fingerprint() {
+        plan = plan.warn("バックアップしたときとパーティション構成が違います。大きさは一致しています");
+    }
+    if profile.support_tier != crate::profile::SupportTier::Verified {
+        plan = plan.warn(format!("プロファイル「{}」は実機未検証（実験的/汎用）です", profile.display_name));
+    }
+    Ok(plan)
 }
 
 pub fn restore_table(device: &Device, pair: &GptPair, saved: &Backup) -> Result<OperationPlan> {
+    restore_table_with_profile(device, pair, saved, &DeviceProfile::spacewar())
+}
+
+pub fn restore_table_with_profile(
+    device: &Device,
+    pair: &GptPair,
+    saved: &Backup,
+    profile: &DeviceProfile,
+) -> Result<OperationPlan> {
     require_mode(device, DeviceMode::Recovery)?;
     let table = backup::check_table_restore(&device.serial, pair, saved)?;
     let changes = gpt::diff(&pair.primary, &table.primary);
     if changes.is_empty() && pair.consistent() {
         return Err(Error::invalid("現在の GPT と同じ内容です。書き戻す必要はありません"));
+    }
+    for c in &changes {
+        if crate::guard::is_frozen_for(&c.name, profile) {
+            return Err(Error::blocked(format!("凍結パーティション {} の境界が変わるため拒否しました", c.name)));
+        }
     }
     let mut plan = OperationPlan::new(
         "GPT を書き戻す",
@@ -433,6 +528,12 @@ pub fn restore_table(device: &Device, pair: &GptPair, saved: &Backup) -> Result<
     .warn("パーティションの境界が変わると、中のデータは読めなくなります")
     .warn("終わったら、リカバリを再起動してから次の操作に進んでください")
     .typed("GPT");
+    if profile.support_tier != crate::profile::SupportTier::Verified {
+        plan = plan.warn(format!(
+            "プロファイル「{}」は実機未検証です。容量バリアント一致を必ず確認してください",
+            profile.display_name
+        ));
+    }
     plan.changes = changes;
     Ok(plan)
 }
@@ -499,10 +600,21 @@ pub fn repair(
     selected: &[String],
     config: Option<&ConfigBackup>,
 ) -> Result<OperationPlan> {
+    repair_with_profile(target, facts, report, selected, config, &DeviceProfile::spacewar())
+}
+
+pub fn repair_with_profile(
+    target: &WinTarget,
+    facts: &Snapshot,
+    report: &Report,
+    selected: &[String],
+    config: Option<&ConfigBackup>,
+    profile: &DeviceProfile,
+) -> Result<OperationPlan> {
     if selected.is_empty() {
         return Err(Error::invalid("修復する項目を選んでください"));
     }
-    let ops = doctor::repair_ops(facts, report, selected, config)?;
+    let ops = doctor::repair_ops_with_profile(facts, report, selected, config, profile)?;
     Ok(windows_plan(
         format!("診断結果の修復（{} 項目）", selected.len()),
         target,
@@ -512,11 +624,16 @@ pub fn repair(
             selected: selected.to_vec(),
             config: config.cloned(),
             ops: ops.clone(),
+            profile: Box::new(profile.clone()),
         },
     ))
 }
 
 pub fn config_backup(target: &WinTarget) -> OperationPlan {
+    config_backup_with_profile(target, &DeviceProfile::spacewar())
+}
+
+pub fn config_backup_with_profile(target: &WinTarget, profile: &DeviceProfile) -> OperationPlan {
     OperationPlan::new(
         "Wi-Fi・レジストリ構成のバックアップ",
         Risk::Low,
@@ -528,16 +645,25 @@ pub fn config_backup(target: &WinTarget) -> OperationPlan {
                 "reg export Enum\\ACPI\\QCOM06E0 (PILC)".into(),
                 "reg export Enum\\ACPI\\QCOM0AE2 (WPSS)".into(),
                 "reg export Enum\\ACPI\\QCOM0A20 (SSDD)".into(),
-                "reg export Control\\Class\\{4d36e972-…}\\NNNN (WCN6750)".into(),
+                "reg export Control\\Class\\{4d36e972-…}\\NNNN (WLAN)".into(),
                 "bcdedit /enum all".into(),
             ],
         )],
-        Action::ConfigBackup { target: target.clone() },
+        Action::ConfigBackup { target: target.clone(), profile: Box::new(profile.clone()) },
     )
 }
 
 pub fn config_restore(target: &WinTarget, facts: &Snapshot, config: &ConfigBackup) -> Result<OperationPlan> {
-    let ops = config.restore_ops(facts)?;
+    config_restore_with_profile(target, facts, config, &DeviceProfile::spacewar())
+}
+
+pub fn config_restore_with_profile(
+    target: &WinTarget,
+    facts: &Snapshot,
+    config: &ConfigBackup,
+    profile: &DeviceProfile,
+) -> Result<OperationPlan> {
+    let ops = config.restore_ops_with_profile(facts, profile)?;
     if ops.is_empty() {
         return Err(Error::invalid("書き戻せるファイルがありません"));
     }
@@ -545,18 +671,37 @@ pub fn config_restore(target: &WinTarget, facts: &Snapshot, config: &ConfigBacku
         "Wi-Fi・レジストリ構成の復元".into(),
         target,
         &ops,
-        Action::ConfigRestore { target: target.clone(), config: config.clone(), ops: ops.clone() },
+        Action::ConfigRestore {
+            target: target.clone(),
+            config: config.clone(),
+            ops: ops.clone(),
+            profile: Box::new(profile.clone()),
+        },
     )
     .warn("必ずこの端末で作ったバックアップを使ってください"))
 }
 
 pub fn driver_change(target: &WinTarget, facts: &epinephrine::Facts, change: &Change) -> Result<OperationPlan> {
-    let ops = epinephrine::change_ops(facts, change)?;
+    driver_change_with_profile(target, facts, change, &DeviceProfile::spacewar())
+}
+
+pub fn driver_change_with_profile(
+    target: &WinTarget,
+    facts: &epinephrine::Facts,
+    change: &Change,
+    profile: &DeviceProfile,
+) -> Result<OperationPlan> {
+    let ops = epinephrine::change_ops_with_profile(facts, change, profile)?;
     let mut plan = windows_plan(
         change.title(),
         target,
         &ops,
-        Action::Driver { target: target.clone(), change: change.clone(), ops: ops.clone() },
+        Action::Driver {
+            target: target.clone(),
+            change: change.clone(),
+            ops: ops.clone(),
+            profile: Box::new(profile.clone()),
+        },
     );
     plan.warnings.extend(change.warnings());
     Ok(plan)
@@ -566,6 +711,16 @@ pub fn driver_change(target: &WinTarget, facts: &epinephrine::Facts, change: &Ch
 
 /// Back to LineageOS: restore the Android partition table, then sideload.
 pub fn return_to_android(device: &Device, pair: &GptPair, saved: &Backup, zip: &Path) -> Result<OperationPlan> {
+    return_to_android_with_profile(device, pair, saved, zip, &DeviceProfile::spacewar())
+}
+
+pub fn return_to_android_with_profile(
+    device: &Device,
+    pair: &GptPair,
+    saved: &Backup,
+    zip: &Path,
+    profile: &DeviceProfile,
+) -> Result<OperationPlan> {
     require_mode(device, DeviceMode::Recovery)?;
     if pair.primary.layout() != Layout::Woa {
         return Err(Error::invalid(format!("現在の GPT は「{}」です。戻す必要はありません", pair.primary.layout())));
@@ -573,6 +728,12 @@ pub fn return_to_android(device: &Device, pair: &GptPair, saved: &Backup, zip: &
     let table = backup::check_table_restore(&device.serial, pair, saved)?;
     if table.primary.layout() != Layout::Stock {
         return Err(Error::invalid("選んだバックアップは Android の構成ではありません"));
+    }
+    let changes = gpt::diff(&pair.primary, &table.primary);
+    for c in &changes {
+        if crate::guard::is_frozen_for(&c.name, profile) {
+            return Err(Error::blocked(format!("凍結パーティション {} の境界が変わるため拒否しました", c.name)));
+        }
     }
     let is_zip = zip.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     if !(is_zip && zip.is_file()) {
@@ -594,14 +755,17 @@ pub fn return_to_android(device: &Device, pair: &GptPair, saved: &Backup, zip: &
     .warn("Windows と、その中のデータはすべて消えます")
     .warn("userdata の大きさが変わるため、LineageOS の起動前にリカバリで「Factory reset」が必要です")
     .typed("LINEAGE");
-    plan.changes = gpt::diff(&pair.primary, &table.primary);
+    if profile.support_tier != crate::profile::SupportTier::Verified {
+        plan = plan.warn(format!("プロファイル「{}」は実機未検証です", profile.display_name));
+    }
+    plan.changes = changes;
     Ok(plan)
 }
 
 pub fn install_windows(request: &InstallRequest) -> Result<OperationPlan> {
     let steps = request.steps()?;
-    Ok(OperationPlan::new(
-        "Windows をインストール",
+    let mut plan = OperationPlan::new(
+        format!("Windows をインストール ({})", request.profile.display_name),
         Risk::High,
         Binding { windows: Some(request.target_label()), ..Binding::default() },
         steps.into_iter().map(|(title, commands)| Step::new(title, commands)).collect(),
@@ -609,7 +773,14 @@ pub fn install_windows(request: &InstallRequest) -> Result<OperationPlan> {
     )
     .warn(format!("{} に Windows を展開します。空の NTFS ボリュームであることを確認してください", request.win_drive()))
     .warn("イメージの展開には 30 分以上かかることがあります。途中でケーブルを抜かないでください")
-    .typed(request.win_drive()))
+    .typed(request.win_drive());
+    if request.profile.support_tier != crate::profile::SupportTier::Verified {
+        plan = plan.warn(format!(
+            "プロファイル「{}」は実機未検証です。対象機種とドライバー構成を確認してください",
+            request.profile.display_name
+        ));
+    }
+    Ok(plan)
 }
 
 #[cfg(test)]

@@ -414,7 +414,8 @@ fn disk_controls(app: &mut App, ui: &mut Ui) {
                     ui.label("USB Gadget はオフラインです");
                     match app.elevated {
                         Some(true) => {
-                            if button(ui, !app.is_running(Task::Volumes), "ディスクをオンライン化").clicked() {
+                            if button(ui, !app.is_running(Task::Volumes), "ディスクをオンライン化").clicked()
+                            {
                                 online = true;
                             }
                         }

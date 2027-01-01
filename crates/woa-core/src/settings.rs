@@ -25,6 +25,8 @@ pub struct Settings {
     pub backup_dir: String,
     pub uefi_dir: String,
     pub last_serial: String,
+    /// Selected device profile id (`""` or `"auto"` for automatic detection).
+    pub profile_id: String,
 }
 
 impl Default for Settings {
@@ -42,6 +44,7 @@ impl Default for Settings {
             backup_dir: String::new(),
             uefi_dir: String::new(),
             last_serial: String::new(),
+            profile_id: String::new(),
         }
     }
 }

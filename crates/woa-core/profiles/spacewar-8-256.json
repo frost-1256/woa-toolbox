@@ -1,0 +1,226 @@
+{
+  "id": "spacewar-8-256",
+  "aliases": [],
+  "display_name": "Nothing Phone (1) (8GB / 256GB)",
+  "soc": "Snapdragon 778G+ (SM7325)",
+  "variant": "RAM 8GB / UFS 256GB",
+  "support_tier": "experimental",
+  "description": "Nothing Phone (1) (spacewar / RAM 8GB / UFS 256GB 別容量プロファイル)",
+  "is_generic": false,
+  "cautions": [
+    "8GB/128GB モデルとは UFS LUN 0 容量・GPT ジオメトリが異なります（128GB 用 GPT は書き戻さないこと）",
+    "UFS LUN 5 (sdf) への生書き込みは厳禁（EDL 文鎮化）",
+    "AMSS (QCOM0A1C) は起動時 ConfigFlags=1 を維持すること",
+    "実機操作前に必ず GPT と persist / modemst1 / modemst2 / fsg をバックアップしてください"
+  ],
+  "hardware": {
+    "storage_type": "UFS 3.1",
+    "ab_slots": true,
+    "display_panel": "1080x2400 OLED 120Hz",
+    "bootloader_notes": [
+      "音量下 + 電源で Fastboot",
+      "Lineage Recovery で ADB / USB Mass Storage が利用可能"
+    ]
+  },
+  "match_rules": {
+    "adb_products": ["spacewar", "Spacewar"],
+    "acpi_markers": ["IDP07325", "^QCOM0A1B$", "^AKAT0001$", "^FTSX3680$"]
+  },
+  "storage": {
+    "disk": "sda",
+    "expected_sector_size": 4096,
+    "udc": "a600000.dwc3",
+    "mass_storage_supported": true,
+    "ram_gb": 8,
+    "storage_gb": 256,
+    "min_disk_gib": 200,
+    "max_disk_gib": 270,
+    "forbidden_luns": ["sdf (UFS LUN 5)"],
+    "required_backup_partitions": ["persist", "ssd", "metadata", "misc", "modemst1", "modemst2", "fsg"],
+    "extra_frozen_partitions": ["fsc"]
+  },
+  "doctor": {
+    "expected_cpus": 8,
+    "toxic_bcd": ["isolatedcontext", "flightsigning", "allowedinmemorysettings"],
+    "numproc_pass_note": "制限なし（8 コア）。IRM 修正済みの UEFI が前提です",
+    "numproc_warn_note": "0x101 は UEFI の IRM 修正で解決済みで、制限は古い UEFI でだけ必要です",
+    "disabled_devices": [
+      {
+        "id": "QCOM0A1B",
+        "short_id": "QCOM0A1B",
+        "name": "ADSP",
+        "default_instance": "2&daba3ff&0",
+        "allow_online_ok": true,
+        "online_ok_note": "有効（ConfigFlags=0、動作中 — DSDT v35+ / spacewar_adsp.mbn）",
+        "offline_opt_in_note": "DSDT v35+ と spacewar_adsp.mbn がある環境なら正常です；古い DSDT では無効化が必要です"
+      },
+      {
+        "id": "QCOM0A1C",
+        "short_id": "QCOM0A1C",
+        "name": "AMSS",
+        "default_instance": "2&daba3ff&0"
+      },
+      {
+        "id": "QCOM0A1E",
+        "short_id": "QCOM0A1E",
+        "name": "QSM",
+        "default_instance": "2&daba3ff&0"
+      },
+      {
+        "id": "QCOM0AB0",
+        "short_id": "QCOM0AB0",
+        "name": "CDSP",
+        "default_instance": "2&daba3ff&0"
+      },
+      {
+        "id": "VEN_QCOM&DEV_0A36&SUBSYS_IDP07325&REV_0118",
+        "short_id": "QCOM0A36",
+        "name": "旧 GPU (qcdxkm)",
+        "default_instance": "0"
+      }
+    ],
+    "services": [
+      {
+        "name": "qci2c",
+        "wanted": 4,
+        "why": "4 以外では WHEA 0x124 の原因になります",
+        "absent_ok": "未導入 / 削除済み (OSS QUPv3 構成では正常)"
+      },
+      {
+        "name": "cnghwassist",
+        "wanted": 4,
+        "why": "4 以外では起動に失敗することがあります"
+      },
+      {
+        "name": "QcTrEE",
+        "wanted": 3,
+        "why": "PIL と Wi-Fi の連鎖に必要です"
+      }
+    ],
+    "qctree": {
+      "secure_services": [
+        "{16A1AB50-7413-4875-893D-2E5AA0B79888}",
+        "{AE865C08-4A07-404D-BE51-D9A0465E23E5}",
+        "{EB3C7242-1B1A-4D51-AB55-F268F018F860}"
+      ],
+      "backup_file": "qctree_params.reg"
+    },
+    "subsystems": [
+      {
+        "check_id": "wifi_pilc",
+        "title": "PILC (QCOM06E0)",
+        "device_id": "QCOM06E0",
+        "subkeys": ["IMEM", "PGCM", "PilConfig", "SubsystemLoad\\WPSS"],
+        "backup_file": "pilc_qcom06e0.reg",
+        "warn_only_on_missing": false
+      },
+      {
+        "check_id": "wifi_wpss",
+        "title": "WPSS (QCOM0AE2)",
+        "device_id": "QCOM0AE2",
+        "subkeys": ["Desktop\\0", "Mappings", "PDInfo", "Resources"],
+        "backup_file": "wpss_qcom0ae2.reg",
+        "warn_only_on_missing": false
+      },
+      {
+        "check_id": "wifi_ssdd",
+        "title": "SSDD (QCOM0A20)",
+        "device_id": "QCOM0A20",
+        "subkeys": ["PDInfo"],
+        "backup_file": "ssdd_qcom0a20.reg",
+        "warn_only_on_missing": true
+      }
+    ],
+    "wlan": {
+      "driver_match_regex": "Qualcomm|WCN6750|FastConnect",
+      "driver_label": "WCN6750",
+      "expected_fw_version": "00816"
+    },
+    "pnp": [
+      {
+        "key": "epinephrine",
+        "title": "Akatsuki Epinephrine",
+        "pattern": "ACPI\\VEN_AKAT&DEV_0001*",
+        "gpu_expected_major": "20.",
+        "missing_is_warn": true,
+        "missing_hint": "ACPI\\AKAT0001 がありません（v33-akat より前の DSDT？）"
+      },
+      {
+        "key": "touch",
+        "title": "タッチ (FT3680)",
+        "pattern": "ACPI\\FTSX3680\\0"
+      },
+      {
+        "key": "tscp",
+        "title": "タッチ電源 (TSCP)",
+        "pattern": "ACPI\\QCOM0AF0\\0",
+        "skip_if_ok_key": "touch",
+        "skip_hint": "未検出（FT3680 SPI 単体動作 / 新 DSDT では不要）"
+      },
+      {
+        "key": "bluetooth",
+        "title": "Bluetooth UART",
+        "pattern": "ACPI\\QCOM0A6B\\*"
+      },
+      {
+        "key": "wifi",
+        "title": "Wi-Fi (WCN6750)",
+        "pattern": "WPSS\\VEN_QCOM&DEV_0A28*"
+      }
+    ],
+    "adsp_pnp_pattern": "ACPI\\QCOM0A1B\\*",
+    "qup_services": ["EpiI2c", "EpiI2cSpb", "EpiUart", "EpiGpi", "EpiSpi"],
+    "qup_label": "OSS QUPv3 (spacewar-qup)",
+    "fingerprint": {
+      "service": "SpacewarFpWbdi",
+      "engine_adapter_dll": "SpacewarEngineAdapter.dll",
+      "overlay_service": "SpacewarFodOverlay",
+      "label": "指紋認証 (Windows Hello)"
+    },
+    "config_backup_prefix": "spacewar-8-256-config"
+  },
+  "gpu": {
+    "epinephrine_supported": true,
+    "driver_stack": "Akatsuki Epinephrine (Adreno 642L)",
+    "hardware_id": "ACPI\\AKAT0001",
+    "instance": "ACPI\\VEN_AKAT&DEV_0001&SUBSYS_IDP07325&REV_0118\\0",
+    "expected_major": "20.",
+    "missing_hint": "ACPI\\AKAT0001 がありません（v33-akat 以降の UEFI が必要）",
+    "firmware": [
+      {
+        "title": "a660_gmu.bin",
+        "path": "Epinephrine\\fw\\a660_gmu.bin",
+        "min_size": 1,
+        "max_size": 262144,
+        "size_hint": "1〜262144 バイトのはずです"
+      },
+      {
+        "title": "a660_sqe.fw",
+        "path": "Epinephrine\\fw\\a660_sqe.fw",
+        "min_size": 40496,
+        "max_size": 40496,
+        "size_hint": "40496 バイトのはずです"
+      },
+      {
+        "title": "a660_zap.elf",
+        "path": "Epinephrine\\fw\\a660_zap.elf",
+        "alt_path": "Epinephrine\\fw\\a660_zap.mbn",
+        "min_size": 14264,
+        "max_size": 14264,
+        "size_hint": "14264 バイトのはずです",
+        "alt_hint": "a660_zap.mbn だけがあります。ドライバーは a660_zap.elf を開きます"
+      }
+    ]
+  },
+  "uefi": {
+    "fastboot_boot_supported": true,
+    "repository": "frost-1256/Mu-Silicium",
+    "main_branch": "main",
+    "workflow": "spacewar.yml",
+    "artifact": "uefi-spacewar",
+    "image_prefix": "Mu-spacewar",
+    "required_fix_commit": "200bed848af1feb2a10900ee1e0ca285c0ebb1b8",
+    "required_fix_tag": "irm-fix",
+    "required_fix_label": "IRM 修正（0x101 対策）"
+  }
+}

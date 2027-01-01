@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::doctor::{Status, SystemOp};
+use crate::profile::{DeviceProfile, FirmwareRule};
 use crate::winrm::{PowerShell, Script, WinTarget};
 use crate::{Error, Result, unhex};
 
@@ -211,6 +212,8 @@ pub struct Facts {
     pub win_root: String,
     pub control_set: String,
     pub spacewar: bool,
+    #[serde(default)]
+    pub resolved_instance: Option<String>,
     pub service_exists: bool,
     pub device_exists: bool,
     #[serde(default)]
@@ -291,13 +294,34 @@ fn blob(map: &BTreeMap<String, Value>, name: &str) -> Option<Vec<u8>> {
 }
 
 pub fn collect(shell: &PowerShell, target: &WinTarget) -> Result<Facts> {
-    shell.run(target, Script::Epinephrine, collect_params())
+    collect_with_profile(shell, target, &DeviceProfile::spacewar())
 }
 
+pub fn collect_with_profile(shell: &PowerShell, target: &WinTarget, profile: &DeviceProfile) -> Result<Facts> {
+    shell.run(target, Script::Epinephrine, collect_params_for(profile))
+}
+
+#[cfg(test)]
 pub(crate) fn collect_params() -> Value {
+    collect_params_for(&DeviceProfile::spacewar())
+}
+
+pub(crate) fn collect_params_for(profile: &DeviceProfile) -> Value {
+    let mut files: Vec<String> = Vec::new();
+    for rule in &profile.gpu.firmware {
+        files.push(rule.path.clone());
+        if let Some(alt) = &rule.alt_path {
+            files.push(alt.clone());
+        }
+    }
+    if files.is_empty() {
+        files = vec![FW_GMU.into(), FW_SQE.into(), FW_ZAP_ELF.into(), FW_ZAP_MBN.into()];
+    }
+    let instance = if profile.gpu.instance.is_empty() { INSTANCE } else { profile.gpu.instance.as_str() };
     json!({
-        "instance": INSTANCE,
-        "files": [FW_GMU, FW_SQE, FW_ZAP_ELF, FW_ZAP_MBN],
+        "instance": instance,
+        "hw_pattern": profile.acpi_match_regex(),
+        "files": files,
         "acl_files": DLLS,
         "tail_bytes": TAIL_BYTES,
     })
@@ -369,15 +393,19 @@ pub struct State {
 }
 
 pub fn evaluate(facts: &Facts, target: &WinTarget) -> State {
+    evaluate_with_profile(facts, target, &DeviceProfile::spacewar())
+}
+
+pub fn evaluate_with_profile(facts: &Facts, target: &WinTarget, profile: &DeviceProfile) -> State {
     let cfg = facts.umd_cfg.as_deref().map(UmdConfig::parse);
     State {
         target: target.label(),
-        driver: driver_item(facts),
+        driver: driver_item(facts, profile),
         configured_mode: dword(&facts.service, "EpiWddmMode").map(WddmMode::from_value),
         strikes: dword(&facts.service, "EpiWddmBootStrikes").unwrap_or(0),
         settings: settings(facts),
         gpu_started: dword(&facts.boot_state, "GpuStarted").map(|v| v != 0),
-        firmware: firmware(&facts.files),
+        firmware: firmware_for(&facts.files, &profile.gpu.firmware),
         dll_access: facts.acl.iter().map(acl_item).collect(),
         diagnostics: diagnostics(&facts.diag),
         packages: facts.packages.clone(),
@@ -387,11 +415,16 @@ pub fn evaluate(facts: &Facts, target: &WinTarget) -> State {
     }
 }
 
-fn driver_item(facts: &Facts) -> Item {
+fn driver_item(facts: &Facts, profile: &DeviceProfile) -> Item {
     let title = "ドライバー";
     let driver = &facts.driver;
     if !facts.device_exists {
-        return item(title, Status::Fail, format!("{HARDWARE_ID} がありません（v33-akat 以降の UEFI が必要）"));
+        let hint = if profile.gpu.missing_hint.is_empty() {
+            format!("{HARDWARE_ID} がありません")
+        } else {
+            profile.gpu.missing_hint.clone()
+        };
+        return item(title, Status::Fail, hint);
     }
     let Some(version) = driver.version.as_deref().filter(|v| !v.is_empty()) else {
         return item(title, Status::Fail, "ドライバーが割り当てられていません");
@@ -401,8 +434,10 @@ fn driver_item(facts: &Facts) -> Item {
     if let Some(inf) = &driver.inf {
         detail.push_str(&format!("（{inf}）"));
     }
-    if !version.starts_with("20.") {
-        detail.push_str(" — 20.x 以外は 0xC0000182 で起動に失敗します");
+    if let Some(major) = profile.gpu.expected_major.as_deref().filter(|m| !m.is_empty())
+        && !version.starts_with(major)
+    {
+        detail.push_str(&format!(" — {major}x 以外は 0xC0000182 で起動に失敗します"));
         return item(title, Status::Fail, detail);
     }
     match driver.status.as_deref() {
@@ -426,27 +461,28 @@ fn settings(facts: &Facts) -> Vec<(String, String)> {
         .collect()
 }
 
-fn firmware(files: &[FileFacts]) -> Vec<Item> {
+fn firmware_for(files: &[FileFacts], rules: &[FirmwareRule]) -> Vec<Item> {
     let size = |path: &str| files.iter().find(|f| f.path.eq_ignore_ascii_case(path)).and_then(|f| f.size);
-    let check = |title: &str, path: &str, ok: fn(u64) -> bool, rule: &str| match size(path) {
-        None => item(title, Status::Fail, format!("C:\\{path} がありません")),
-        Some(n) if ok(n) => item(title, Status::Pass, format!("{n} バイト")),
-        Some(n) => item(title, Status::Fail, format!("{n} バイト（{rule}）")),
-    };
-    let zap = |n: u64| n == 14_264;
-    let zap_item = match (size(FW_ZAP_ELF), size(FW_ZAP_MBN)) {
-        (None, Some(n)) => item(
-            "a660_zap.elf",
-            Status::Warn,
-            format!("a660_zap.mbn（{n} バイト）だけがあります。ドライバーは a660_zap.elf を開きます"),
-        ),
-        _ => check("a660_zap.elf", FW_ZAP_ELF, zap, "14264 バイトのはずです"),
-    };
-    vec![
-        check("a660_gmu.bin", FW_GMU, |n| n > 0 && n <= 0x4_0000, "1〜262144 バイトのはずです"),
-        check("a660_sqe.fw", FW_SQE, |n| n == 40_496, "40496 バイトのはずです"),
-        zap_item,
-    ]
+    rules
+        .iter()
+        .map(|rule| {
+            if let Some(alt_path) = rule.alt_path.as_deref()
+                && size(&rule.path).is_none()
+                && let Some(n) = size(alt_path)
+            {
+                let note =
+                    rule.alt_hint.as_deref().unwrap_or("代替ファイルだけがあります。ドライバーは主ファイルを開きます");
+                return item(&rule.title, Status::Warn, format!("{n} バイト — {note}"));
+            }
+            match size(&rule.path) {
+                None => item(&rule.title, Status::Fail, format!("C:\\{} がありません", rule.path)),
+                Some(n) if n >= rule.min_size && n <= rule.max_size => {
+                    item(&rule.title, Status::Pass, format!("{n} バイト"))
+                }
+                Some(n) => item(&rule.title, Status::Fail, format!("{n} バイト（{}）", rule.size_hint)),
+            }
+        })
+        .collect()
 }
 
 /// Read and execute, or a generic right that includes both.
@@ -685,12 +721,29 @@ impl Change {
 
 /// The operations for a change, checked against the current state.
 pub fn change_ops(facts: &Facts, change: &Change) -> Result<Vec<SystemOp>> {
+    change_ops_with_profile(facts, change, &DeviceProfile::spacewar())
+}
+
+/// Profile-aware operations for a GPU driver change.
+pub fn change_ops_with_profile(facts: &Facts, change: &Change, profile: &DeviceProfile) -> Result<Vec<SystemOp>> {
+    if !profile.gpu.epinephrine_supported {
+        return Err(Error::blocked(format!(
+            "プロファイル「{}」では Akatsuki Epinephrine GPU 管理は無効です",
+            profile.display_name
+        )));
+    }
     if !facts.spacewar {
-        return Err(Error::blocked("対象が Nothing Phone (1) の Windows ではありません"));
+        return Err(Error::blocked(format!("対象が {} の Windows ではありません", profile.display_name)));
     }
     let set = |path: String, name: &str, value| SystemOp::Dword { path, name: name.into(), value, create: false };
     let service = format!("{}\\{SERVICE_KEY}", facts.control_set);
-    let parameters = format!("{}\\Enum\\{INSTANCE}\\Device Parameters", facts.control_set);
+    let instance = facts
+        .resolved_instance
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!profile.gpu.instance.is_empty()).then_some(profile.gpu.instance.as_str()))
+        .unwrap_or(INSTANCE);
+    let parameters = format!("{}\\Enum\\{instance}\\Device Parameters", facts.control_set);
     let config = || UmdConfig::parse(facts.umd_cfg.as_deref().unwrap_or_default());
     let write = |cfg: &UmdConfig| {
         vec![SystemOp::WriteText { path: format!("{}{UMD_CFG}", facts.win_root), text: cfg.render() }]
@@ -701,7 +754,9 @@ pub fn change_ops(facts: &Facts, change: &Change) -> Result<Vec<SystemOp>> {
         }
         Change::FullWddm(false) => Ok(vec![set(service, "EpiWddmMode", 0)]),
         Change::FullWddm(true) => {
-            if let Some(bad) = firmware(&facts.files).into_iter().find(|i| i.status == Status::Fail) {
+            if let Some(bad) =
+                firmware_for(&facts.files, &profile.gpu.firmware).into_iter().find(|i| i.status == Status::Fail)
+            {
                 return Err(Error::blocked(format!("GPU ファームウェアが使えません: {} {}", bad.title, bad.detail)));
             }
             let own = |name: &str, value| SystemOp::Dword {
@@ -745,13 +800,21 @@ pub fn change_ops(facts: &Facts, change: &Change) -> Result<Vec<SystemOp>> {
                 .iter()
                 .find(|p| p.inf == *inf)
                 .ok_or_else(|| Error::invalid("指定した INF がドライバーストアにありません"))?;
-            if !package.version.starts_with("20.") {
+            if let Some(major) = profile.gpu.expected_major.as_deref().filter(|m| !m.is_empty())
+                && !package.version.starts_with(major)
+            {
                 return Err(Error::blocked(format!(
-                    "DriverVer {} は割り当てません。20.x 以外は 0xC0000182 で起動に失敗します",
+                    "DriverVer {} は割り当てません。{major}x 以外は 0xC0000182 で起動に失敗します",
                     package.version
                 )));
             }
-            Ok(vec![SystemOp::ForceBind { hardware_id: HARDWARE_ID.into(), inf: inf.clone() }])
+            let hwid = if !profile.gpu.hardware_id.is_empty() && !profile.gpu.hardware_id.contains('*') {
+                profile.gpu.hardware_id.clone()
+            } else {
+                // Derive ACPI\<ID> from resolved_instance if generic wildcard was used.
+                instance.split('\\').take(2).collect::<Vec<_>>().join("\\")
+            };
+            Ok(vec![SystemOp::ForceBind { hardware_id: hwid, inf: inf.clone() }])
         }
     }
 }

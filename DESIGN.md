@@ -1,10 +1,12 @@
-# WoA Toolbox 設計書 v2.0
+# WoA Toolbox 設計書 v2.1
 
-2026-12-29 時点の設計です。Flutter 版（v0.4 まで）の設計書は、タグ `archive/flutter-v1` にあります。
+2027-01-01 時点の設計です。Flutter 版（v0.4 まで）の設計書は、タグ `archive/flutter-v1` にあります。
 
 ## 1. 対象と目的
 
-対象は Nothing Phone (1)（spacewar / SM7325）1 機種だけです。Windows on ARM の導入後に起きる既知の問題を診断して直し、GPU ドライバーを切り替え、いつでも LineageOS に戻せるようにします。
+Qualcomm Snapdragon 搭載の Windows on ARM 端末を対象に、診断・修復・GPU ドライバー管理・UEFI RAM 起動・GPT バックアップ/復元・Windows 展開・LineageOS 復旧を安全に行うデスクトップアプリです。
+
+**デバイスプロファイル制**を採用しており、基準となる検証済み機種は Nothing Phone (1)（`spacewar-8-128`: RAM 8GB / UFS 128GB 専用）です。同機種の別容量バリアント（`spacewar-8-256` / `spacewar-12-256`）や Xiaomi 11T Pro（`vili`）、汎用フォールバック（`generic-qcom-woa`）、さらにユーザー配置 JSON（`%APPDATA%\woa-toolbox\profiles\*.json`）に対応します。詳細は [docs/PROFILES.md](docs/PROFILES.md) を参照してください。
 
 汎用のフラッシュツールは目指しません。端末のファームウェアを書き換える機能は持ちません。
 
@@ -12,26 +14,33 @@
 
 ```text
 crates/
-├── woa-core   UI に依存しない本体。判定と計画はすべてここにある
-├── woa-gui    egui の画面。計画を承認できる唯一の場所
-└── woa-mcp    標準入出力の MCP サーバー。読み取りと計画だけ
+├── woa-core     UI に依存しない本体。プロファイル・判定・計画・安全ガード・実行はすべてここにある
+├── woa-bridge   WinUI 3 向けのローカル JSON-RPC 2.0 標準入出力ブリッジ（計画の承認・実行と進捗配信）
+├── woa-gui      クロスプラットフォーム / Linux 向けの egui 画面
+└── woa-mcp      標準入出力の MCP サーバー。読み取りと計画だけ（承認・実行コードを持たない）
+
+winui/
+├── WoaToolbox.Core        C# DTO・非同期 JSON-RPC クライアント・DesignMetrics（4px グリッド / 同心角丸 / WCAG）
+├── WoaToolbox.Core.Tests  xUnit テスト（実 woa-bridge --demo 往復テスト + DesignMetrics コントラスト検証）
+└── WoaToolbox.WinUI       Windows メインのネイティブ WinUI 3 (.NET 10 / Windows App SDK 1.8 / x64 + ARM64)
 ```
 
 `woa-core` の主なモジュールです。
 
 | モジュール | 役割 |
 |---|---|
+| `profile` | デバイスプロファイル（組み込み 5 種＋ユーザー JSON 読み込み、製品コード・LUN 0 容量・ACPI による自動判別） |
 | `runner` | 外部コマンドの実行。引数は配列で渡し、シェルを通さない |
-| `guard` | 実行してよいコマンドの許可リストと、凍結パーティション |
+| `guard` | 実行してよいコマンドの許可リストと、共通＋プロファイル別凍結パーティション |
 | `device` | 端末の検出、固定、Mass Storage、端末で実行できるコマンドの定型 |
 | `gpt` | GPT の解析、CRC、構成の判定、差分、書き込み範囲の型 |
 | `backup` | パーティションのバックアップと復元 |
-| `doctor` | 診断項目の判定と修復の組み立て、構成バックアップ |
-| `epinephrine` | GPU ドライバーの状態と設定 |
-| `uefi` | イメージのライブラリと GitHub Actions からの取得 |
+| `doctor` | プロファイル駆動の診断判定・RAM 容量バリアント照合・修復組み立て・構成バックアップ |
+| `epinephrine` | Akatsuki Epinephrine GPU ドライバーの状態と設定（`epinephrine_supported=false` 機種ではブロック） |
+| `uefi` | イメージのライブラリとプロファイル別 GitHub Actions からの取得 |
 | `winrm` | 埋め込み PowerShell スクリプトの実行（ローカルと WinRM） |
 | `plan` / `execute` | 操作計画と、承認済みの計画の実行 |
-| `wizard` | LineageOS に戻す手順と Windows のインストール |
+| `wizard` | プロファイル駆動の Windows 展開と LineageOS に戻す手順 |
 | `sim` | テストとデモで使う模擬の端末 |
 
 ## 3. 安全設計
@@ -59,9 +68,12 @@ crates/
 - 現在の GPT に実在し、書き戻しを許可したパーティションの範囲
 - GPT 自身が使う、ディスクの先頭と末尾の領域
 
-### 3.3 凍結パーティション
+### 3.3 凍結パーティションとハードウェア保護ガード
 
-`super`、`abl`、`xbl`、`devinfo`、`tz`、`modem`、`boot`、`vbmeta` などは、スロットの接尾辞と大文字小文字の違いも含めて書き込めません。GPT を書き戻すときも、これらの範囲が動く内容なら拒否します。
+- `super`、`abl`、`xbl`、`devinfo`、`tz`、`modem`、`boot`、`vbmeta` などの共通凍結パーティションに加え、プロファイルの `storage.extra_frozen_partitions`（例: `fsc`、`cust`、`mi_ext`）もスロット接尾辞・大文字小文字を含めて書き込めません。GPT 書き戻し時にこれらの境界が動く場合も拒否します。
+- `storage.min_disk_gib..=max_disk_gib`、`storage.expected_sector_size`、`storage.ram_gb` で実機の容量・セクタ長・利用可能 RAM を照合し、別容量バリアント（例: 128GB プロファイルと 256GB 端末）の取り違えを警告します。
+- `gpu.epinephrine_supported = false` のプロファイルでは GPU タブ自体を非表示にし、`woa-core` / `woa-bridge` でも GPU 操作を拒否します。`storage.mass_storage_supported`・`uefi.fastboot_boot_supported` も同様に UI とコアの双方で制御します。
+- `match_rules.acpi_markers` に一致するハードウェアが対象 Windows に見つからない場合、修復と GPU 変更を拒否します。
 
 ### 3.4 計画と承認
 
@@ -141,10 +153,16 @@ PowerShell は事実を集めて JSON で返すだけで、判定と修復の組
 
 ## 8. 画面
 
-- 時間のかかる処理は別のスレッドで動かし、結果をチャネルで受け取ります。
-- 画面は白と黒だけで構成し、色は状態（正常、注意、異常）にだけ使います。
-- 日本語フォントは起動時に OS から読み込みます。ソース中のすべての文字に字形があることを、テストで確認しています。
-- 幅が狭いときは、ナビゲーションを上に移します。端末の縦画面でも使えます。
+### Windows（WinUI 3・メイン）
+
+- Mica Backdrop・カスタムタイトルバー（プロファイル切替・権限/DEMO バッジ）・`NavigationView` によるネイティブ Fluent 2 UI。
+- `WoaToolbox.Core/DesignMetrics.cs` で 4px グリッド（`U = 4`）、同心角丸階層（外枠カード / ダイアログ `12px` → ネストカード / コールアウト `8px` → コントロール / バッジ `6px` → カプセルピル `H/2 = 12px`）、`ContentDialog` 内寸の厳密幅制約（`540px <= 620 - 48`）、Dark / Light 両テーマの WCAG コントラスト比 `>= 6.0:1` を自動テストで保証します。
+- 計画確認ダイアログは複数の注意を 1 つのコールアウトに統合し、コマンド詳細は各ステップまたは一括で開閉できる折りたたみ表示にしています。
+- 時間のかかる処理は `woa-bridge` 側のワーカースレッドで実行し、`event/progress` / `event/completed` 通知で非同期に進捗バーを更新します。
+
+### Linux / クロスプラットフォーム（egui）
+
+- 既存の `woa-gui` は Linux 向けフォールバックおよびヘッドレス UI テスト用に維持しています。
 
 ## 9. テスト
 

@@ -237,11 +237,9 @@ fn absent_subsystem_keys_are_made_only_offline() {
 
 #[test]
 fn service_start_types() {
-    for (name, wrong, wanted, absent_status) in [
-        ("qci2c", 0, 4, Status::Pass),
-        ("cnghwassist", 0, 4, Status::Warn),
-        ("QcTrEE", 0, 3, Status::Warn),
-    ] {
+    for (name, wrong, wanted, absent_status) in
+        [("qci2c", 0, 4, Status::Pass), ("cnghwassist", 0, 4, Status::Warn), ("QcTrEE", 0, 3, Status::Warn)]
+    {
         let id = format!("service_{name}");
         let (facts, report, check) = broken(true, &id, |f| f["services"][name] = json!(wrong));
         assert_eq!(check.status, Status::Fail);
@@ -313,7 +311,7 @@ fn qctree_parameters_go_back_to_the_verified_values() {
 
     let (.., check) = broken(true, "qctree_parameters", |f| f["qctree"] = json!({ "exists": false }));
     assert_eq!(check.status, Status::Fail);
-    assert_eq!(check.repair.unwrap().needs_backup, Some("qctree_params.reg"));
+    assert_eq!(check.repair.unwrap().needs_backup.as_deref(), Some("qctree_params.reg"));
 }
 
 fn sample_backup() -> ConfigBackup {
@@ -682,4 +680,68 @@ fn control_set_names_from_the_script_are_checked() {
     for bad in ["", "ControlSet1", "ControlSet001\\..", "SYSTEM", "ControlSetABC"] {
         assert!(!is_control_set(bad), "{bad}");
     }
+}
+
+#[test]
+fn ram_variant_warns_only_when_physical_ram_mismatches_profile() {
+    let mut ok = healthy_example(false);
+    ok["online"]["total_ram_mb"] = json!(7106); // ~6.94 GiB usable on 8GB spacewar
+    let facts: Snapshot = serde_json::from_value(ok).unwrap();
+    let report = evaluate_with_profile(&facts, &WinTarget::Local, &DeviceProfile::spacewar());
+    assert!(report.check("ram_variant").is_none());
+    assert!(report.check("cpu_cores").unwrap().detail.contains("6.9 GiB"));
+
+    let mut mismatch = healthy_example(false);
+    mismatch["online"]["total_ram_mb"] = json!(11200); // ~10.9 GiB usable -> 12GB variant
+    let facts: Snapshot = serde_json::from_value(mismatch).unwrap();
+    let report = evaluate_with_profile(&facts, &WinTarget::Local, &DeviceProfile::spacewar());
+    let ram = report.check("ram_variant").expect("mismatch should emit ram_variant check");
+    assert_eq!(ram.status, Status::Warn);
+    assert!(ram.detail.contains("8GB"));
+
+    // Same 12GB unit under spacewar-12-256 passes with no warning.
+    let report12 = evaluate_with_profile(&facts, &WinTarget::Local, &DeviceProfile::spacewar_12_256());
+    assert!(report12.check("ram_variant").is_none());
+}
+
+#[test]
+fn generic_profile_checks_display_net_battery_and_pnp_errors_without_epinephrine() {
+    let mut facts_json = healthy_example(false);
+    facts_json["online"]["display_adapters"] = json!([{
+        "id": "PCI\\VEN_17CB\\0",
+        "name": "Qualcomm Adreno 660 GPU",
+        "status": "OK",
+        "problem": "CM_PROB_NONE",
+        "service": "qcdxkm",
+        "version": "31.0.10.0",
+    }]);
+    facts_json["online"]["net_adapters"] = json!([{
+        "id": "PCI\\VEN_17CB&DEV_1103\\0",
+        "name": "Qualcomm FastConnect 6900 Wi-Fi 6E",
+        "status": "OK",
+        "problem": "CM_PROB_NONE",
+        "service": "qcwlan",
+        "version": "1.0.0.1",
+    }]);
+    facts_json["online"]["batteries"] = json!([{
+        "id": "ACPI\\PNP0C0A\\0",
+        "name": "Microsoft ACPI-Compliant Control Method Battery",
+        "status": "OK",
+        "problem": "CM_PROB_NONE",
+    }]);
+    facts_json["online"]["pnp_errors"] = json!([{
+        "id": "ACPI\\QCOM9999\\0",
+        "name": "Unknown Sensor",
+        "class": "System",
+        "problem": "CM_PROB_FAILED_START",
+    }]);
+    let facts: Snapshot = serde_json::from_value(facts_json).unwrap();
+    let report = evaluate_with_profile(&facts, &WinTarget::Local, &DeviceProfile::generic());
+    assert!(report.check("epinephrine").is_none(), "generic profile must not check Epinephrine");
+    assert_eq!(report.check("display_adapter").unwrap().status, Status::Pass);
+    assert_eq!(report.check("net_adapter").unwrap().status, Status::Pass);
+    assert_eq!(report.check("battery").unwrap().status, Status::Pass);
+    let err = report.check("pnp_errors").unwrap();
+    assert_eq!(err.status, Status::Warn);
+    assert!(err.detail.contains("Unknown Sensor"));
 }

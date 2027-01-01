@@ -1,0 +1,85 @@
+{
+  "id": "generic-qcom-woa",
+  "display_name": "汎用 Qualcomm WoA",
+  "soc": "Qualcomm Snapdragon (Generic)",
+  "variant": "汎用フォールバック",
+  "support_tier": "generic",
+  "description": "未登録の Qualcomm Snapdragon WoA 端末向け（Epinephrine GPU タブ無効・共通診断のみ）",
+  "is_generic": true,
+  "cautions": [
+    "汎用プロファイルでは機種固有の修復と Epinephrine GPU 管理を安全のため無効化しています",
+    "パーティション操作の前に必ず GPT と persist / modemst1 / modemst2 / fsg をバックアップしてください",
+    "Epinephrine や固有チェックを使う場合は %APPDATA%\\woa-toolbox\\profiles\\ に機種別 JSON を作成してください"
+  ],
+  "hardware": {
+    "storage_type": "UFS / eMMC",
+    "ab_slots": true,
+    "display_panel": "未指定",
+    "bootloader_notes": [
+      "端末固有の Fastboot / Recovery 起動手順を確認してから操作してください"
+    ]
+  },
+  "match_rules": {
+    "adb_products": [],
+    "acpi_markers": ["QCOM", "AKAT"]
+  },
+  "storage": {
+    "disk": "sda",
+    "expected_sector_size": null,
+    "udc": "a600000.dwc3",
+    "mass_storage_supported": true,
+    "forbidden_luns": ["ブートファームウェア格納 LUN (xbl / abl / tz)"],
+    "required_backup_partitions": ["persist", "modemst1", "modemst2", "fsg"],
+    "extra_frozen_partitions": ["fsc"]
+  },
+  "doctor": {
+    "expected_cpus": null,
+    "toxic_bcd": ["isolatedcontext", "flightsigning", "allowedinmemorysettings"],
+    "numproc_pass_note": "制限なし",
+    "numproc_warn_note": "CPU コア数が制限されています。不要であれば削除できます",
+    "require_sleep_study_disabled": true,
+    "check_generic_classes": true,
+    "check_pnp_errors": true,
+    "disabled_devices": [],
+    "services": [
+      {
+        "name": "cnghwassist",
+        "wanted": 4,
+        "why": "4 以外では起動に失敗することがあります"
+      }
+    ],
+    "qctree": null,
+    "subsystems": [],
+    "wlan": {
+      "driver_match_regex": "Qualcomm|FastConnect|WCN",
+      "driver_label": "Qualcomm WLAN",
+      "expected_fw_version": null
+    },
+    "pnp": [],
+    "adsp_pnp_pattern": null,
+    "qup_services": [],
+    "qup_label": "OSS QUPv3",
+    "fingerprint": null,
+    "config_backup_prefix": "woa-config"
+  },
+  "gpu": {
+    "epinephrine_supported": false,
+    "driver_stack": "汎用 / 純正 GPU ドライバー (Epinephrine 未使用)",
+    "hardware_id": "",
+    "instance": "",
+    "expected_major": null,
+    "missing_hint": "",
+    "firmware": []
+  },
+  "uefi": {
+    "fastboot_boot_supported": true,
+    "repository": "",
+    "main_branch": "main",
+    "workflow": "",
+    "artifact": "",
+    "image_prefix": "Mu-woa",
+    "required_fix_commit": null,
+    "required_fix_tag": null,
+    "required_fix_label": null
+  }
+}

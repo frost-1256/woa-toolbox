@@ -8,6 +8,7 @@ use crate::backup::{self, Backup};
 use crate::device::{DeviceMode, Phone, RebootTarget};
 use crate::doctor::{self, ConfigBackup};
 use crate::execute::{self, Outcome, Progress, Report};
+use crate::profile::{DeviceProfile, SupportTier};
 use crate::runner::{CommandRunner, CommandSpec};
 use crate::winrm::{PowerShell, Volumes, WinTarget};
 use crate::{Error, Result};
@@ -57,6 +58,7 @@ pub struct InstallRequest {
     pub drivers: Option<PathBuf>,
     pub unattend: Option<PathBuf>,
     pub config: Option<ConfigBackup>,
+    pub profile: DeviceProfile,
 }
 
 impl InstallRequest {
@@ -74,7 +76,13 @@ impl InstallRequest {
             drivers: None,
             unattend: None,
             config: None,
+            profile: DeviceProfile::spacewar(),
         })
+    }
+
+    pub fn with_profile(mut self, profile: DeviceProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// Uses folders instead of the drives. For tests and the simulated phone.
@@ -201,11 +209,14 @@ impl InstallRequest {
             steps.push(step("ドライバーを組み込む", vec![self.driver_spec(drivers).preview()]));
         }
         let fixes = if self.config.is_some() {
-            "既知の問題を先に直し、保存した Wi-Fi 構成を書き戻す"
+            format!("{} 向けの既知の問題を直し、構成バックアップを書き戻す", self.profile.display_name)
         } else {
-            "既知の問題を先に直す（無効化デバイス、qci2c、cnghwassist、SleepStudy、Sysprep など）"
+            format!(
+                "{} 向けの既知の問題を先に直す（BCD・サービス・SleepStudy・Sysprep など）",
+                self.profile.display_name
+            )
         };
-        steps.push(step(fixes, Vec::new()));
+        steps.push(step(&fixes, Vec::new()));
         if self.unattend.is_some() {
             steps.push(step("unattend.xml を Windows\\Panther に置く", Vec::new()));
         }
@@ -254,17 +265,18 @@ pub(crate) fn install_windows(
 
     report(Progress::note("既知の問題を直しています"));
     let target = request.target();
-    let mut facts = doctor::collect(&shell, &target)?;
+    let profile = &request.profile;
+    let mut facts = doctor::collect_with_profile(&shell, &target, profile)?;
     // A new installation knows no hardware yet. That the volume is the phone was checked above.
     facts.spacewar = true;
-    let before = doctor::evaluate(&facts, &target);
+    let before = doctor::evaluate_with_profile(&facts, &target, profile);
     let selected: Vec<String> = before
         .checks
         .iter()
         .filter(|c| {
             c.repair.as_ref().is_some_and(|r| {
                 r.recommended
-                    && match r.needs_backup {
+                    && match r.needs_backup.as_deref() {
                         Some(file) => request.config.as_ref().is_some_and(|b| b.files.contains_key(file)),
                         None => true,
                     }
@@ -272,12 +284,12 @@ pub(crate) fn install_windows(
         })
         .map(|c| c.id.clone())
         .collect();
-    let ops = doctor::repair_ops(&facts, &before, &selected, request.config.as_ref())?;
+    let ops = doctor::repair_ops_with_profile(&facts, &before, &selected, request.config.as_ref(), profile)?;
     if !ops.is_empty() {
-        execute::apply_checked(&shell, &target, &facts.control_set, &ops, None)?;
+        execute::apply_checked_with_profile(&shell, &target, &facts.control_set, &ops, profile, None)?;
     }
-    lines.push(format!("既知の問題 {} 項目を先に直しました", selected.len()));
-    if request.config.is_none() {
+    lines.push(format!("{} 向けの既知の問題 {} 項目を先に直しました", profile.display_name, selected.len()));
+    if !profile.doctor.subsystems.is_empty() && request.config.is_none() {
         lines.push("Wi-Fi の構成バックアップが無いため、初回起動の後にドクターで復元してください".into());
     }
 
@@ -300,7 +312,17 @@ pub(crate) fn install_windows(
     if !missing.is_empty() {
         return Err(Error::Io(format!("必要なファイルがありません: {}", missing.join(", "))));
     }
-    lines.insert(0, "Windows を展開しました。「取り出し」をしてから、IRM 修正入りの UEFI で起動してください".into());
+    let boot_hint = match profile.uefi.required_fix_label.as_deref().filter(|s| !s.is_empty()) {
+        Some(label) => format!("{label}入りの UEFI で起動してください"),
+        None => format!("{} 対応の UEFI で起動してください", profile.display_name),
+    };
+    lines.insert(0, format!("Windows を展開しました。「取り出し」をしてから、{boot_hint}"));
+    if profile.support_tier != SupportTier::Verified {
+        lines.push(format!(
+            "注意: 「{}」は実機未検証プロファイルです。初回起動後にドクターで状態を確認してください",
+            profile.display_name
+        ));
+    }
     Ok(Outcome { lines, folder: None })
 }
 
@@ -331,7 +353,12 @@ fn build_boot(runner: &Arc<dyn CommandRunner>, request: &InstallRequest, lines: 
         for [id, name, value] in request.boot_entries() {
             runner.run(&request.bcdedit_spec(&["/set", &id, &name, &value]))?.check("bcdedit")?;
         }
-        for name in ["isolatedcontext", "flightsigning", "allowedinmemorysettings"] {
+        let toxic: Vec<&str> = if request.profile.doctor.toxic_bcd.is_empty() {
+            vec!["isolatedcontext", "flightsigning", "allowedinmemorysettings"]
+        } else {
+            request.profile.doctor.toxic_bcd.iter().map(String::as_str).collect()
+        };
+        for name in toxic {
             // Fails when the value does not exist, which is the wanted state.
             runner.run(&request.bcdedit_spec(&["/deletevalue", "{default}", name]))?;
         }

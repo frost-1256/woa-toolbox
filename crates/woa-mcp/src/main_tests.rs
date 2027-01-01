@@ -52,6 +52,7 @@ fn handshake_and_tool_list() {
     assert_eq!(
         names,
         [
+            "list_profiles",
             "list_devices",
             "get_device_status",
             "get_gpt_layout",

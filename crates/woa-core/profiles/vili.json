@@ -1,0 +1,137 @@
+{
+  "id": "vili",
+  "display_name": "Xiaomi 11T Pro",
+  "soc": "Snapdragon 888 (SM8350)",
+  "variant": "UFS 3.1 (128GB / 256GB)",
+  "support_tier": "experimental",
+  "description": "Xiaomi 11T Pro (vili / SM8350)",
+  "is_generic": false,
+  "cautions": [
+    "実験的プロファイルです。実機操作前に必ず GPT と persist / modemst1 / modemst2 / fsg をバックアップしてください",
+    "Akatsuki Epinephrine (AKAT8350) を使う場合は対応 DSDT を含む UEFI が前提です（純正 qcdxkm を使う場合はカスタム JSON で epinephrine_supported=false にしてください）",
+    "別容量バリアント（128GB / 256GB）間で GPT バックアップを流用しないでください"
+  ],
+  "hardware": {
+    "storage_type": "UFS 3.1",
+    "ab_slots": true,
+    "display_panel": "1080x2400 AMOLED 120Hz",
+    "bootloader_notes": [
+      "音量下 + 電源で Fastboot",
+      "TWRP / Lineage Recovery で ADB / Mass Storage を使用"
+    ]
+  },
+  "match_rules": {
+    "adb_products": ["vili", "vili_global", "vili_eea", "vili_in", "vili_jp"],
+    "acpi_markers": ["AKAT8350", "QCOM080D", "QCOM0635", "IDP08350"]
+  },
+  "storage": {
+    "disk": "sda",
+    "expected_sector_size": 4096,
+    "udc": "a600000.dwc3",
+    "mass_storage_supported": true,
+    "forbidden_luns": ["sde / sdf (ブート・EFS 保護 LUN)"],
+    "required_backup_partitions": ["persist", "modemst1", "modemst2", "fsg", "metadata", "misc"],
+    "extra_frozen_partitions": ["fsc", "cust", "mi_ext"]
+  },
+  "doctor": {
+    "expected_cpus": 8,
+    "toxic_bcd": ["isolatedcontext", "flightsigning", "allowedinmemorysettings"],
+    "numproc_pass_note": "制限なし（8 コア）",
+    "numproc_warn_note": "CPU コア数が制限されています。不要であれば削除できます",
+    "require_sleep_study_disabled": true,
+    "check_generic_classes": true,
+    "check_pnp_errors": true,
+    "disabled_devices": [],
+    "services": [
+      {
+        "name": "qci2c",
+        "wanted": 4,
+        "why": "OSS QUPv3 (EpiI2c) と競合する場合、Start=4 にする必要があります",
+        "absent_ok": "未導入 / 削除済み (OSS QUPv3 構成では正常)"
+      },
+      {
+        "name": "cnghwassist",
+        "wanted": 4,
+        "why": "4 以外では起動に失敗することがあります"
+      }
+    ],
+    "qctree": null,
+    "subsystems": [],
+    "wlan": {
+      "driver_match_regex": "Qualcomm|WCN685|FastConnect",
+      "driver_label": "Qualcomm WLAN (WCN685x)",
+      "expected_fw_version": null
+    },
+    "pnp": [
+      {
+        "key": "epinephrine",
+        "title": "Akatsuki Epinephrine (SM8350)",
+        "pattern": "ACPI\\*AKAT*",
+        "gpu_expected_major": "20.",
+        "missing_is_warn": true,
+        "missing_hint": "ACPI\\AKAT8350 が見つかりません（Epinephrine 用 DSDT が必要です）"
+      },
+      {
+        "key": "bluetooth",
+        "title": "Bluetooth",
+        "pattern": "ACPI\\QCOM*BT*",
+        "missing_is_warn": true
+      },
+      {
+        "key": "wifi",
+        "title": "Wi-Fi",
+        "pattern": "PCI\\VEN_17CB*",
+        "missing_is_warn": true
+      }
+    ],
+    "adsp_pnp_pattern": null,
+    "qup_services": ["EpiI2c", "EpiI2cSpb", "EpiUart", "EpiGpi", "EpiSpi"],
+    "qup_label": "OSS QUPv3 (Epi*)",
+    "fingerprint": null,
+    "config_backup_prefix": "vili-config"
+  },
+  "gpu": {
+    "epinephrine_supported": true,
+    "driver_stack": "Akatsuki Epinephrine (Adreno 660)",
+    "hardware_id": "ACPI\\AKAT8350",
+    "instance": "ACPI\\VEN_AKAT&DEV_8350\\0",
+    "expected_major": "20.",
+    "missing_hint": "ACPI\\AKAT8350 がありません（Akatsuki 対応 DSDT の UEFI が必要です）",
+    "firmware": [
+      {
+        "title": "a660_gmu.bin",
+        "path": "Epinephrine\\fw\\a660_gmu.bin",
+        "min_size": 1,
+        "max_size": 524288,
+        "size_hint": "1〜524288 バイトのはずです"
+      },
+      {
+        "title": "a660_sqe.fw",
+        "path": "Epinephrine\\fw\\a660_sqe.fw",
+        "min_size": 1,
+        "max_size": 131072,
+        "size_hint": "Adreno 660 SQE ファームウェアが必要です"
+      },
+      {
+        "title": "a660_zap.elf",
+        "path": "Epinephrine\\fw\\a660_zap.elf",
+        "alt_path": "Epinephrine\\fw\\a660_zap.mbn",
+        "min_size": 1,
+        "max_size": 131072,
+        "size_hint": "a660_zap.elf が必要です",
+        "alt_hint": "a660_zap.mbn だけがあります。ドライバーは a660_zap.elf を開きます"
+      }
+    ]
+  },
+  "uefi": {
+    "fastboot_boot_supported": true,
+    "repository": "Project-Silicium/Mu-Silicium",
+    "main_branch": "main",
+    "workflow": "vili.yml",
+    "artifact": "vili-uefi",
+    "image_prefix": "Mu-vili",
+    "required_fix_commit": null,
+    "required_fix_tag": null,
+    "required_fix_label": null
+  }
+}

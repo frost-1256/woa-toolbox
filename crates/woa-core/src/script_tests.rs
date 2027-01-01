@@ -572,12 +572,22 @@ function Set-Disk {
     // Bringing online succeeds ONLY when one matching, safe offline USB Gadget exists.
     let cases = [
         ("ok", vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "RAW", false, false, true)], 4, true),
-        ("wrong_number", vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "RAW", false, false, true)], 5, false),
+        (
+            "wrong_number",
+            vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "RAW", false, false, true)],
+            5,
+            false,
+        ),
         ("nvme_bus", vec![disk(4, "NVMe", "Linux File-Stor Gadget USB Device", "RAW", false, false, true)], 4, false),
         ("wrong_name", vec![disk(4, "USB", "Generic USB Flash Disk", "RAW", false, false, true)], 4, false),
         ("boot_disk", vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "RAW", true, false, true)], 4, false),
         ("system_disk", vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "RAW", false, true, true)], 4, false),
-        ("already_online", vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "GPT", false, false, false)], 4, false),
+        (
+            "already_online",
+            vec![disk(4, "USB", "Linux File-Stor Gadget USB Device", "GPT", false, false, false)],
+            4,
+            false,
+        ),
         ("multiple_offline", multi, 4, false),
     ];
     for (label, disks, target, allowed) in cases {

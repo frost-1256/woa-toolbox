@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>WoaToolbox.Core</RootNamespace>
+    <AssemblyName>WoaToolbox.Core</AssemblyName>
+  </PropertyGroup>
+</Project>

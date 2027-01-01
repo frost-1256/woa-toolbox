@@ -4602,6 +4602,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "woa-bridge"
+version = "2.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "woa-core",
+]
+
+[[package]]
 name = "woa-core"
 version = "2.0.0"
 dependencies = [

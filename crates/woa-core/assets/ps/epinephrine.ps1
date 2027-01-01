@@ -44,8 +44,19 @@ try {
         $cs = 'SYSTEM\CurrentControlSet'
     }
     $service = "$cs\Services\Epinephrine"
-    $device = "$cs\Enum\$($P.instance)"
-    $out.spacewar = [bool](@(Get-Names "$cs\Enum\ACPI") -match 'IDP07325|^QCOM0A1B$|^AKAT0001$|^FTSX3680$')
+    $acpiNames = @(Get-Names "$cs\Enum\ACPI")
+    $hwPattern = if ($P.hw_pattern) { [string]$P.hw_pattern } else { 'IDP07325|^QCOM0A1B$|^AKAT0001$|^FTSX3680$' }
+    $resolvedInstance = [string]$P.instance
+    if (-not (Test-Key "$cs\Enum\$resolvedInstance")) {
+        $akatId = $acpiNames | Where-Object { $_ -match 'AKAT' } | Select-Object -First 1
+        if ($akatId) {
+            $sub = @(Get-Names "$cs\Enum\ACPI\$akatId") | Select-Object -First 1
+            if ($sub) { $resolvedInstance = "ACPI\$akatId\$sub" }
+        }
+    }
+    $device = "$cs\Enum\$resolvedInstance"
+    $out.resolved_instance = $resolvedInstance
+    $out.spacewar = [bool]($acpiNames -match $hwPattern)
     $out.service_exists = [bool](Test-Key $service)
     $out.device_exists = [bool](Test-Key $device)
     $out.service = Get-AllValues $service
@@ -61,7 +72,7 @@ try {
         $driver.name = Get-Text "$cs\Control\Class\$class" 'DriverDesc'
     }
     if (-not $offline) {
-        $pnp = Get-PnpDevice -InstanceId $P.instance -ErrorAction SilentlyContinue
+        $pnp = Get-PnpDevice -InstanceId $resolvedInstance -ErrorAction SilentlyContinue
         if ($pnp) { $driver.status = [string]$pnp.Status; $driver.problem = [string]$pnp.Problem; $driver.name = $pnp.FriendlyName }
     }
     $out.driver = $driver

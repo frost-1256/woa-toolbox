@@ -41,8 +41,10 @@ $bcdEntry = if ($offline) { '{default}' } else { '{current}' }
 try {
     if (-not $offline) {
         $acpi = @(Get-Names 'SYSTEM\CurrentControlSet\Enum\ACPI')
-        if (-not [bool]($acpi -match 'IDP07325|^QCOM0A1B$|^AKAT0001$|^FTSX3680$')) {
-            throw 'This Windows is not running on a Nothing Phone (1). Nothing was changed.'
+        $hwPattern = if ($P.hw_pattern) { [string]$P.hw_pattern } else { 'IDP07325|^QCOM0A1B$|^AKAT0001$|^FTSX3680$' }
+        $devName = if ($P.device_name) { [string]$P.device_name } else { 'Nothing Phone (1)' }
+        if (-not [bool]($acpi -match $hwPattern)) {
+            throw "This Windows is not running on a $devName. Nothing was changed."
         }
     }
     if ($offline -and $needsBcd -and -not $P.bcd_store) { throw 'The ESP drive is required to change the BCD.' }

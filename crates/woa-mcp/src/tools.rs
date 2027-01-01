@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use woa_core::device::{Device, DeviceMode, Phone, probe};
 use woa_core::doctor::{self, ConfigBackup};
 use woa_core::logging::{AuditLog, redact};
+use woa_core::profile::{DeviceProfile, ProfileRegistry};
 use woa_core::runner::CommandRunner;
 use woa_core::settings::Settings;
 use woa_core::uefi::{Entry, Library};
@@ -46,6 +47,7 @@ pub fn definitions() -> Value {
         "win_drive": { "type": "string", "description": "Drive of the phone's Windows, for example R: (offline)." },
         "esp_drive": { "type": "string", "description": "Drive of the phone's ESP, for example Y: (offline). Without it the BCD is not checked." },
         "computer": { "type": "string", "description": "Name or address of the phone (winrm). Default: the setting of the GUI." },
+        "profile": { "type": "string", "description": "Device profile id (e.g. spacewar, vili, generic-qcom-woa). Default: auto/settings." },
     });
     let mut repair = target.clone();
     repair["checks"] = json!({
@@ -55,6 +57,7 @@ pub fn definitions() -> Value {
     });
     repair["config_backup_dir"] = json!({ "type": "string", "description": "Folder with a saved Wi-Fi configuration, needed for the PILC, WPSS and SSDD keys." });
     json!([
+        tool("list_profiles", "List device profiles", "Lists built-in and custom device profiles.", json!({}), &[]),
         tool("list_devices", "List devices", "Lists phones connected through adb and fastboot.", json!({}), &[]),
         tool(
             "get_device_status",
@@ -159,6 +162,7 @@ impl Tools {
     /// `None` for an unknown tool.
     pub fn call(&self, name: &str, arguments: &Value) -> Option<Result<Value>> {
         Some(match name {
+            "list_profiles" => self.list_profiles(),
             "list_devices" => self.list_devices(),
             "get_device_status" => self.device_status(arguments),
             "get_gpt_layout" => self.gpt_layout(arguments),
@@ -217,6 +221,31 @@ impl Tools {
         }
     }
 
+    fn profile(&self, arguments: &Value) -> Result<DeviceProfile> {
+        let reg = ProfileRegistry::load(&self.data_dir);
+        if let Some(id) = text(arguments, "profile")? {
+            return reg
+                .by_id(id)
+                .cloned()
+                .ok_or_else(|| Error::invalid(format!("不明なデバイスプロファイルです: {id}")));
+        }
+        if !self.settings.profile_id.trim().is_empty()
+            && !self.settings.profile_id.eq_ignore_ascii_case("auto")
+            && let Some(p) = reg.by_id(&self.settings.profile_id)
+        {
+            return Ok(p.clone());
+        }
+        Ok(DeviceProfile::spacewar())
+    }
+
+    fn list_profiles(&self) -> Result<Value> {
+        let reg = ProfileRegistry::load(&self.data_dir);
+        Ok(json!({
+            "profiles": reg.all(),
+            "warnings": reg.warnings(),
+        }))
+    }
+
     fn list_devices(&self) -> Result<Value> {
         Ok(serde_json::to_value(probe(self.runner.as_ref()))?)
     }
@@ -260,7 +289,8 @@ impl Tools {
     }
 
     fn run_doctor(&self, arguments: &Value) -> Result<Value> {
-        let (_, report) = doctor::diagnose(&self.shell(), &self.target(arguments)?)?;
+        let profile = self.profile(arguments)?;
+        let (_, report) = doctor::diagnose_with_profile(&self.shell(), &self.target(arguments)?, &profile)?;
         let mut value = serde_json::to_value(&report)?;
         value["summary"] = json!({
             "pass": report.count(doctor::Status::Pass),
@@ -273,8 +303,9 @@ impl Tools {
 
     fn epinephrine_status(&self, arguments: &Value) -> Result<Value> {
         let target = self.target(arguments)?;
-        let facts = epinephrine::collect(&self.shell(), &target)?;
-        let mut value = serde_json::to_value(epinephrine::evaluate(&facts, &target))?;
+        let profile = self.profile(arguments)?;
+        let facts = epinephrine::collect_with_profile(&self.shell(), &target, &profile)?;
+        let mut value = serde_json::to_value(epinephrine::evaluate_with_profile(&facts, &target, &profile))?;
         for (name, log) in [("umd_log_tail", &facts.umd_log), ("umd_vk_log_tail", &facts.umd_vk_log)] {
             value[name] = log.as_deref().map(|l| epinephrine::tail(l, 40)).into();
         }
@@ -297,15 +328,17 @@ impl Tools {
 
     fn plan_repair(&self, arguments: &Value) -> Result<Value> {
         let target = self.target(arguments)?;
+        let profile = self.profile(arguments)?;
         let config = text(arguments, "config_backup_dir")?.map(|d| ConfigBackup::load(Path::new(d))).transpose()?;
-        let (facts, report) = doctor::diagnose(&self.shell(), &target)?;
+        let (facts, report) = doctor::diagnose_with_profile(&self.shell(), &target, &profile)?;
         let mut left_out = Vec::new();
         let selected = match list(arguments, "checks")? {
             Some(ids) => ids,
             None => {
                 let has = |file: &str| config.as_ref().is_some_and(|c| c.files.contains_key(file));
                 let (ready, waiting): (Vec<_>, Vec<_>) = report.recommended().into_iter().partition(|id| {
-                    let needs = report.check(id).and_then(|c| c.repair.as_ref()).and_then(|r| r.needs_backup);
+                    let needs =
+                        report.check(id).and_then(|c| c.repair.as_ref()).and_then(|r| r.needs_backup.as_deref());
                     needs.is_none_or(has)
                 });
                 left_out = waiting;
@@ -315,7 +348,7 @@ impl Tools {
         if selected.is_empty() && left_out.is_empty() {
             return Ok(json!({ "message": "修復が必要な項目はありません", "executed": false }));
         }
-        let plan = plan::repair(&target, &facts, &report, &selected, config.as_ref())?;
+        let plan = plan::repair_with_profile(&target, &facts, &report, &selected, config.as_ref(), &profile)?;
         let mut value = planned(&plan);
         value["checks"] = json!(selected);
         value["needs_config_backup"] = json!(left_out);

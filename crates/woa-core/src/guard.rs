@@ -51,6 +51,11 @@ pub fn is_frozen_partition(name: &str) -> bool {
     FROZEN_PARTITIONS.contains(&base) || FROZEN_PARTITIONS.contains(&name.as_str())
 }
 
+/// Checks both the global frozen list and `profile.storage.extra_frozen_partitions`.
+pub fn is_frozen_for(name: &str, profile: &crate::profile::DeviceProfile) -> bool {
+    is_frozen_partition(name) || profile.storage.is_extra_frozen(name)
+}
+
 pub fn ensure_restorable(name: &str) -> Result<()> {
     if is_frozen_partition(name) {
         return Err(Error::blocked(format!("{name} は凍結対象のパーティションです")));
@@ -59,6 +64,13 @@ pub fn ensure_restorable(name: &str) -> Result<()> {
         return Err(Error::blocked(format!("{name} は書き戻しの対象に入っていません")));
     }
     Ok(())
+}
+
+pub fn ensure_restorable_for(name: &str, profile: &crate::profile::DeviceProfile) -> Result<()> {
+    if is_frozen_for(name, profile) {
+        return Err(Error::blocked(format!("{name} は凍結対象のパーティションです")));
+    }
+    ensure_restorable(name)
 }
 
 /// Serial numbers go to adb and fastboot as an argument of their own; this keeps them from being options.

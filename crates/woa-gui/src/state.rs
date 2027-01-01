@@ -677,9 +677,10 @@ impl App {
     pub fn run_doctor(&mut self) {
         match self.target() {
             Ok(target) => self.spawn(Task::Doctor, move |core, _| {
-                Event::Doctor(doctor::diagnose(&core.shell(), &target).map(|(facts, report)| {
-                    Box::new(Diagnosis { target, facts, report })
-                }))
+                Event::Doctor(
+                    doctor::diagnose(&core.shell(), &target)
+                        .map(|(facts, report)| Box::new(Diagnosis { target, facts, report })),
+                )
             }),
             Err(e) => self.notice = Some(e.to_string()),
         }
@@ -698,8 +699,8 @@ impl App {
     }
 
     /// The file of the configuration backup that a repair still lacks.
-    pub fn missing_file(&self, id: &str) -> Option<&'static str> {
-        let file = self.doctor.as_ref()?.report.check(id)?.repair.as_ref()?.needs_backup?;
+    pub fn missing_file(&self, id: &str) -> Option<&str> {
+        let file = self.doctor.as_ref()?.report.check(id)?.repair.as_ref()?.needs_backup.as_deref()?;
         let there = self.config.as_ref().is_some_and(|c| c.files.contains_key(file));
         (!there).then_some(file)
     }

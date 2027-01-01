@@ -54,7 +54,7 @@ fn row(app: &mut App, ui: &mut Ui, check: &Check) {
     let missing = check
         .repair
         .as_ref()
-        .and_then(|r| r.needs_backup)
+        .and_then(|r| r.needs_backup.as_deref())
         .filter(|file| app.config.as_ref().is_none_or(|c| !c.files.contains_key(*file)));
     ui.horizontal_top(|ui| {
         // The column of check boxes keeps its width, so that all badges line up.

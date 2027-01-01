@@ -11,45 +11,18 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::profile::{DeviceProfile, DisabledDeviceRule};
 use crate::winrm::{PowerShell, Script, WinTarget};
 use crate::{Error, Result, sha256_hex};
 
-/// Devices that crash or hang Windows when they start: `ConfigFlags` bit 0 keeps them off.
+/// Default spacewar disabled devices (used by test fixtures).
+#[allow(dead_code)]
 const DISABLED_DEVICES: [(&str, &str, &str); 5] = [
     ("QCOM0A1B", "ADSP", "2&daba3ff&0"),
     ("QCOM0A1C", "AMSS", "2&daba3ff&0"),
     ("QCOM0A1E", "QSM", "2&daba3ff&0"),
     ("QCOM0AB0", "CDSP", "2&daba3ff&0"),
     ("VEN_QCOM&DEV_0A36&SUBSYS_IDP07325&REV_0118", "旧 GPU (qcdxkm)", "0"),
-];
-
-struct ServiceRule {
-    name: &'static str,
-    wanted: u32,
-    why: &'static str,
-    /// When `Some`, absence of the service key is `Pass` with this detail; otherwise `Warn`.
-    absent_ok: Option<&'static str>,
-}
-
-const SERVICES: [ServiceRule; 3] = [
-    ServiceRule {
-        name: "qci2c",
-        wanted: 4,
-        why: "4 以外では WHEA 0x124 の原因になります",
-        absent_ok: Some("未導入 / 削除済み (OSS QUPv3 構成では正常)"),
-    },
-    ServiceRule {
-        name: "cnghwassist",
-        wanted: 4,
-        why: "4 以外では起動に失敗することがあります",
-        absent_ok: None,
-    },
-    ServiceRule {
-        name: "QcTrEE",
-        wanted: 3,
-        why: "PIL と Wi-Fi の連鎖に必要です",
-        absent_ok: None,
-    },
 ];
 
 const SECURE_SERVICES: [&str; 3] = [
@@ -62,14 +35,11 @@ const PILC: &str = "QCOM06E0";
 const WPSS: &str = "QCOM0AE2";
 const SSDD: &str = "QCOM0A20";
 
-/// Boot entries that a host template brings in and that stop spacewar from booting.
-const TOXIC_BCD: [&str; 3] = ["isolatedcontext", "flightsigning", "allowedinmemorysettings"];
-
 const WLAN_FW: &str = "00816";
 const NET_CLASS: &str = "Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
 const QCTREE_PARAMS: &str = "Services\\QcTrEE\\Parameters";
 
-/// Check key, label, instance id pattern.
+/// Check key, label, instance id pattern (used by test fixtures).
 const PNP: [(&str, &str, &str); 5] = [
     ("epinephrine", "Akatsuki Epinephrine", "ACPI\\VEN_AKAT&DEV_0001*"),
     ("touch", "タッチ (FT3680)", "ACPI\\FTSX3680\\0"),
@@ -84,8 +54,17 @@ const PNP: [(&str, &str, &str); 5] = [
 pub struct Snapshot {
     pub offline: bool,
     pub control_set: String,
-    /// The registry has hardware that only spacewar has.
+    /// The registry has hardware matching the active device profile.
     pub spacewar: bool,
+    /// Enum\ACPI subkey names collected for automatic profile detection.
+    #[serde(default)]
+    pub acpi_names: Vec<String>,
+    /// Physical size (GiB) of the target's LUN 0 / OS disk for automatic capacity-variant detection.
+    #[serde(default)]
+    pub disk_gib: Option<u64>,
+    /// All ACPI device instances currently disabled (`ConfigFlags & 1 != 0`), for profile generation.
+    #[serde(default)]
+    pub disabled_acpi: Vec<DisabledAcpiFact>,
     pub bcd: BcdFacts,
     #[serde(default)]
     pub devices: Vec<DeviceFacts>,
@@ -105,6 +84,14 @@ pub struct Snapshot {
     pub sam: Option<SamFacts>,
     #[serde(default)]
     pub online: Option<OnlineFacts>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DisabledAcpiFact {
+    pub id: String,
+    pub instance: String,
+    #[serde(default)]
+    pub config_flags: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -209,6 +196,9 @@ pub struct SamUser {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OnlineFacts {
     pub cpus: u32,
+    /// Usable physical memory in MiB reported by `Win32_ComputerSystem.TotalPhysicalMemory`.
+    #[serde(default)]
+    pub total_ram_mb: Option<u64>,
     #[serde(default)]
     pub pnp: Vec<PnpFacts>,
     #[serde(default)]
@@ -217,6 +207,42 @@ pub struct OnlineFacts {
     pub qup: Vec<QupFacts>,
     #[serde(default)]
     pub fingerprint: Option<FingerprintFacts>,
+    #[serde(default)]
+    pub display_adapters: Vec<ClassDeviceFacts>,
+    #[serde(default)]
+    pub net_adapters: Vec<ClassDeviceFacts>,
+    #[serde(default)]
+    pub batteries: Vec<ClassDeviceFacts>,
+    #[serde(default)]
+    pub pnp_errors: Vec<PnpErrorFacts>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ClassDeviceFacts {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PnpErrorFacts {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub class: Option<String>,
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -279,23 +305,49 @@ pub struct PnpFacts {
 
 /// Reads the facts. Changes nothing.
 pub fn collect(shell: &PowerShell, target: &WinTarget) -> Result<Snapshot> {
-    let snapshot: Snapshot = shell.run(target, Script::Collect, collect_params())?;
+    collect_with_profile(shell, target, &DeviceProfile::spacewar())
+}
+
+/// Reads the facts according to `profile`. Changes nothing.
+pub fn collect_with_profile(shell: &PowerShell, target: &WinTarget, profile: &DeviceProfile) -> Result<Snapshot> {
+    let snapshot: Snapshot = shell.run(target, Script::Collect, collect_params_for(profile))?;
     if !is_control_set(&snapshot.control_set) {
         return Err(Error::invalid(format!("ControlSet の名前が不正です: {}", snapshot.control_set)));
     }
     Ok(snapshot)
 }
 
+#[cfg(test)]
 pub(crate) fn collect_params() -> serde_json::Value {
+    collect_params_for(&DeviceProfile::spacewar())
+}
+
+pub(crate) fn collect_params_for(profile: &DeviceProfile) -> serde_json::Value {
+    let devices: Vec<&str> = profile.doctor.disabled_devices.iter().map(|d| d.id.as_str()).collect();
+    let services: Vec<&str> = profile.doctor.services.iter().map(|s| s.name.as_str()).collect();
+    let subsystems: Vec<serde_json::Value> =
+        profile.doctor.subsystems.iter().map(|s| json!({ "id": s.device_id, "subkeys": s.subkeys })).collect();
+    let pnp: Vec<serde_json::Value> =
+        profile.doctor.pnp.iter().map(|p| json!({ "key": p.key, "match": p.pattern })).collect();
+    let wlan_pattern =
+        profile.doctor.wlan.as_ref().map(|w| w.driver_match_regex.as_str()).unwrap_or("Qualcomm|FastConnect");
+    let fingerprint = profile.doctor.fingerprint.as_ref().map(|fp| {
+        json!({
+            "service": fp.service,
+            "engine_adapter_dll": fp.engine_adapter_dll,
+            "overlay_service": fp.overlay_service,
+        })
+    });
     json!({
-        "devices": DISABLED_DEVICES.map(|d| d.0),
-        "services": SERVICES.map(|s| s.name),
-        "subsystems": [
-            { "id": PILC, "subkeys": ["IMEM", "PGCM", "PilConfig", "SubsystemLoad\\WPSS"] },
-            { "id": WPSS, "subkeys": ["Desktop\\0", "Mappings", "PDInfo", "Resources"] },
-            { "id": SSDD, "subkeys": ["PDInfo"] },
-        ],
-        "pnp": PNP.map(|(key, _, pattern)| json!({ "key": key, "match": pattern })),
+        "hw_pattern": profile.acpi_match_regex(),
+        "wlan_pattern": wlan_pattern,
+        "devices": devices,
+        "services": services,
+        "subsystems": subsystems,
+        "pnp": pnp,
+        "adsp_pattern": profile.doctor.adsp_pnp_pattern,
+        "qup_services": profile.doctor.qup_services,
+        "fingerprint": fingerprint,
     })
 }
 
@@ -375,7 +427,7 @@ pub struct Repair {
     ops: Vec<SystemOp>,
     /// The repair needs this file of a configuration backup.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub needs_backup: Option<&'static str>,
+    pub needs_backup: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -383,6 +435,8 @@ pub struct Report {
     pub target: String,
     pub offline: bool,
     pub control_set: String,
+    #[serde(default)]
+    pub profile_id: String,
     pub checks: Vec<Check>,
 }
 
@@ -499,11 +553,31 @@ pub struct Applied {
 }
 
 /// Applies `ops`. Backups are made first and every value is read back. The caller holds a confirmed plan.
+#[cfg(test)]
 pub(crate) fn apply(shell: &PowerShell, target: &WinTarget, control_set: &str, ops: &[SystemOp]) -> Result<Applied> {
-    shell.run(target, Script::Apply, apply_params(control_set, ops)?)
+    apply_with_profile(shell, target, control_set, ops, &DeviceProfile::spacewar())
 }
 
+pub(crate) fn apply_with_profile(
+    shell: &PowerShell,
+    target: &WinTarget,
+    control_set: &str,
+    ops: &[SystemOp],
+    profile: &DeviceProfile,
+) -> Result<Applied> {
+    shell.run(target, Script::Apply, apply_params_for(control_set, ops, profile)?)
+}
+
+#[cfg(test)]
 pub(crate) fn apply_params(control_set: &str, ops: &[SystemOp]) -> Result<serde_json::Value> {
+    apply_params_for(control_set, ops, &DeviceProfile::spacewar())
+}
+
+pub(crate) fn apply_params_for(
+    control_set: &str,
+    ops: &[SystemOp],
+    profile: &DeviceProfile,
+) -> Result<serde_json::Value> {
     let labelled: Vec<serde_json::Value> = ops
         .iter()
         .map(|op| {
@@ -525,6 +599,8 @@ pub(crate) fn apply_params(control_set: &str, ops: &[SystemOp]) -> Result<serde_
         "control_set": control_set,
         "online_backup_keys": imported,
         "stamp": crate::logging::stamp(),
+        "hw_pattern": profile.acpi_match_regex(),
+        "device_name": profile.display_name,
     }))
 }
 
@@ -544,6 +620,7 @@ fn is_yes(value: Option<&str>) -> bool {
 
 struct Builder<'a> {
     facts: &'a Snapshot,
+    profile: &'a DeviceProfile,
     checks: Vec<Check>,
 }
 
@@ -624,20 +701,23 @@ impl Builder<'_> {
         }
 
         match value("numproc") {
-            None => self.add(np, group, np_title, Status::Pass, "制限なし（8 コア）。IRM 修正済みの UEFI が前提です"),
+            None => {
+                let note = self.profile.doctor.numproc_pass_note.as_deref().unwrap_or("制限なし");
+                self.add(np, group, np_title, Status::Pass, note);
+            }
             Some(n) => {
-                self.add(
-                    np,
-                    group,
-                    np_title,
-                    Status::Warn,
-                    format!("numproc={n}。0x101 は UEFI の IRM 修正で解決済みで、制限は古い UEFI でだけ必要です"),
-                );
-                self.repair("numproc を削除して 8 コアに戻す", vec![SystemOp::bcd_delete("numproc")]);
+                let note = self.profile.doctor.numproc_warn_note.as_deref().unwrap_or("CPU コア数が制限されています");
+                self.add(np, group, np_title, Status::Warn, format!("numproc={n}。{note}"));
+                let fix_label = match self.profile.doctor.expected_cpus {
+                    Some(c) => format!("numproc を削除して {c} コアに戻す"),
+                    None => "numproc を削除する".to_owned(),
+                };
+                self.repair(&fix_label, vec![SystemOp::bcd_delete("numproc")]);
             }
         }
 
-        let found: Vec<&str> = TOXIC_BCD.into_iter().filter(|n| value(n).is_some()).collect();
+        let found: Vec<&str> =
+            self.profile.doctor.toxic_bcd.iter().map(String::as_str).filter(|n| value(n).is_some()).collect();
         if found.is_empty() {
             self.add(toxic, group, toxic_title, Status::Pass, "ありません");
         } else {
@@ -647,14 +727,15 @@ impl Builder<'_> {
     }
 
     fn devices(&mut self) {
-        for (id, name, instance) in DISABLED_DEVICES {
-            let check = format!("disable_{}", if id.contains('&') { "QCOM0A36" } else { id });
-            let title = format!("{name} ({})", if id.contains('&') { "QCOM0A36" } else { id });
-            let base = format!("Enum\\ACPI\\{id}");
-            let facts = self.facts.devices.iter().find(|d| d.id.eq_ignore_ascii_case(id));
+        let rules = self.profile.doctor.disabled_devices.clone();
+        for rule in &rules {
+            let check = format!("disable_{}", rule.short_id);
+            let title = format!("{} ({})", rule.name, rule.short_id);
+            let base = format!("Enum\\ACPI\\{}", rule.id);
+            let facts = self.facts.devices.iter().find(|d| d.id.eq_ignore_ascii_case(&rule.id));
             let instances = facts.filter(|d| d.present).map_or(&[][..], |d| &d.instances);
-            if id == "QCOM0A1B" {
-                self.adsp(&check, title, &base, instance, instances);
+            if rule.allow_online_ok {
+                self.adsp(&check, title, &base, rule, instances);
                 continue;
             }
             if instances.is_empty() {
@@ -668,7 +749,7 @@ impl Builder<'_> {
                 // Only in an offline hive: on a running system the PnP manager owns these keys.
                 if self.facts.offline {
                     let op = SystemOp::Dword {
-                        path: self.cs(&format!("{base}\\{instance}")),
+                        path: self.cs(&format!("{base}\\{}", rule.default_instance)),
                         name: "ConfigFlags".into(),
                         value: 1,
                         create: true,
@@ -695,7 +776,7 @@ impl Builder<'_> {
         }
     }
 
-    fn adsp(&mut self, check: &str, title: String, base: &str, instance: &str, instances: &[InstanceFacts]) {
+    fn adsp(&mut self, check: &str, title: String, base: &str, rule: &DisabledDeviceRule, instances: &[InstanceFacts]) {
         if instances.is_empty() {
             self.add(
                 check,
@@ -706,7 +787,7 @@ impl Builder<'_> {
             );
             if self.facts.offline {
                 let op = SystemOp::Dword {
-                    path: self.cs(&format!("{base}\\{instance}")),
+                    path: self.cs(&format!("{base}\\{}", rule.default_instance)),
                     name: "ConfigFlags".into(),
                     value: 1,
                     create: true,
@@ -736,13 +817,8 @@ impl Builder<'_> {
             .collect();
         if let Some(online) = &self.facts.online {
             if online.adsp.as_ref().is_some_and(|a| a.status.as_deref() == Some("OK")) {
-                self.add(
-                    check,
-                    Group::Devices,
-                    title,
-                    Status::Pass,
-                    "有効（ConfigFlags=0、動作中 — DSDT v35+ / spacewar_adsp.mbn）",
-                );
+                let note = rule.online_ok_note.as_deref().unwrap_or("有効（ConfigFlags=0、動作中）");
+                self.add(check, Group::Devices, title, Status::Pass, note);
                 return;
             }
             let detail = match &online.adsp {
@@ -757,33 +833,28 @@ impl Builder<'_> {
                         ),
                     }
                 }
-                None => {
-                    "有効（ConfigFlags=0）ですが PnP デバイスが動作していません。古い DSDT では無効化が必要です"
-                        .to_owned()
-                }
+                None => "有効（ConfigFlags=0）ですが PnP デバイスが動作していません。古い DSDT では無効化が必要です"
+                    .to_owned(),
             };
             self.add(check, Group::Devices, title, Status::Warn, detail);
             self.repair("ConfigFlags の bit 0 を立てて無効にする", ops);
             self.optional_repair();
             return;
         }
-        self.add(
-            check,
-            Group::Devices,
-            title,
-            Status::Warn,
-            "有効（ConfigFlags=0）。DSDT v35+ と spacewar_adsp.mbn がある環境なら正常です；古い DSDT では無効化が必要です",
-        );
+        let note =
+            rule.offline_opt_in_note.as_deref().unwrap_or("有効（ConfigFlags=0）。環境によっては無効化が必要です");
+        self.add(check, Group::Devices, title, Status::Warn, format!("有効（ConfigFlags=0）。{note}"));
         self.repair("ConfigFlags の bit 0 を立てて無効にする", ops);
         self.optional_repair();
     }
 
     fn services(&mut self) {
-        for rule in SERVICES {
+        let rules = self.profile.doctor.services.clone();
+        for rule in &rules {
             let id = format!("service_{}", rule.name);
             let title = format!("{} の Start", rule.name);
-            match self.facts.services.get(rule.name).copied().flatten() {
-                None => match rule.absent_ok {
+            match self.facts.services.get(&rule.name).copied().flatten() {
+                None => match rule.absent_ok.as_deref() {
                     Some(detail) => self.add(&id, Group::Services, title, Status::Pass, detail),
                     None => self.add(
                         &id,
@@ -809,17 +880,22 @@ impl Builder<'_> {
                 }
             }
         }
-        self.qctree_parameters();
+        if self.profile.doctor.qctree.is_some() {
+            self.qctree_parameters();
+        }
     }
 
     fn qctree_parameters(&mut self) {
+        let Some(cfg) = self.profile.doctor.qctree.clone() else {
+            return;
+        };
         let facts = &self.facts.qctree;
         let (id, title) = ("qctree_parameters", "QcTrEE の Parameters");
-        let wanted = |guid: &str| SECURE_SERVICES.iter().any(|w| w.eq_ignore_ascii_case(guid));
+        let wanted = |guid: &str| cfg.secure_services.iter().any(|w| w.eq_ignore_ascii_case(guid));
         let enabled = |guid: &str| {
             facts.secure_services.iter().any(|s| s.guid.eq_ignore_ascii_case(guid) && s.enabled == Some(1))
         };
-        let missing: Vec<&str> = SECURE_SERVICES.into_iter().filter(|w| !enabled(w)).collect();
+        let missing: Vec<&str> = cfg.secure_services.iter().map(String::as_str).filter(|w| !enabled(w)).collect();
         let extra: Vec<&SecureService> =
             facts.secure_services.iter().filter(|s| s.enabled == Some(1) && !wanted(&s.guid)).collect();
         let mut problems = Vec::new();
@@ -841,7 +917,10 @@ impl Builder<'_> {
             }
         }
         if problems.is_empty() {
-            let detail = "FSListener=0、QseeLogBuffer=0、SecureServices は検証済みの 3 件だけ";
+            let detail = format!(
+                "FSListener=0、QseeLogBuffer=0、SecureServices は検証済みの {} 件だけ",
+                cfg.secure_services.len()
+            );
             self.add(id, Group::Services, title, Status::Pass, detail);
             return;
         }
@@ -861,69 +940,75 @@ impl Builder<'_> {
         self.repair("検証済みの値に戻す", ops);
         if no_key {
             // Other values under this key are needed as well; they come from the saved configuration.
-            self.needs_backup("qctree_params.reg");
+            self.needs_backup(cfg.backup_file);
         }
     }
 
-    fn needs_backup(&mut self, file: &'static str) {
+    fn needs_backup(&mut self, file: impl Into<String>) {
         if let Some(repair) = self.checks.last_mut().and_then(|c| c.repair.as_mut()) {
-            repair.needs_backup = Some(file);
+            repair.needs_backup = Some(file.into());
         }
     }
 
     fn wifi(&mut self) {
-        for (id, title, device, file) in [
-            ("wifi_pilc", "PILC (QCOM06E0)", PILC, "pilc_qcom06e0.reg"),
-            ("wifi_wpss", "WPSS (QCOM0AE2)", WPSS, "wpss_qcom0ae2.reg"),
-            ("wifi_ssdd", "SSDD (QCOM0A20)", SSDD, "ssdd_qcom0a20.reg"),
-        ] {
-            let facts = self.facts.subsystems.iter().find(|s| s.id == device);
+        let subsystems = self.profile.doctor.subsystems.clone();
+        for sub in &subsystems {
+            let facts = self.facts.subsystems.iter().find(|s| s.id == sub.device_id);
             let (status, detail) = match facts {
                 Some(SubsystemFacts { instance: Some(_), missing, .. }) if missing.is_empty() => {
                     (Status::Pass, "必要なキーがそろっています".to_owned())
                 }
                 Some(SubsystemFacts { instance: Some(_), missing, .. }) => {
-                    // The kit does not check SSDD; Wi-Fi was seen working without its PDInfo.
-                    let status = if device == SSDD { Status::Warn } else { Status::Fail };
+                    let status = if sub.warn_only_on_missing { Status::Warn } else { Status::Fail };
                     (status, format!("Device Parameters に足りないキー: {}", missing.join(", ")))
                 }
                 _ => (Status::Fail, "デバイスのキーがありません".to_owned()),
             };
-            self.add(id, Group::Wifi, title, status, detail);
+            self.add(&sub.check_id, Group::Wifi, &sub.title, status, detail);
             if status != Status::Pass {
-                self.repair(&format!("構成バックアップの {file} を書き戻す"), Vec::new());
-                self.needs_backup(file);
+                self.repair(&format!("構成バックアップの {} を書き戻す", sub.backup_file), Vec::new());
+                self.needs_backup(sub.backup_file.clone());
             }
         }
-        self.wlan_class();
+        if self.profile.doctor.wlan.is_some() {
+            self.wlan_class();
+        }
     }
 
     fn wlan_class(&mut self) {
+        let Some(wlan_cfg) = self.profile.doctor.wlan.clone() else {
+            return;
+        };
         let (id, title) = ("wlan_fw_version", "WLAN fwVersion");
         let (log_id, log_title) = ("wlan_debug_log", "WLAN デバッグログ");
         if self.facts.wlan.is_empty() {
-            self.add(id, Group::Wifi, title, Status::Warn, "WCN6750 のドライバーがまだ登録されていません");
-            self.add(log_id, Group::Wifi, log_title, Status::Skip, "WCN6750 のドライバーがまだ登録されていません");
+            let absent = format!("{} のドライバーがまだ登録されていません", wlan_cfg.driver_label);
+            if wlan_cfg.expected_fw_version.is_some() {
+                self.add(id, Group::Wifi, title, Status::Warn, absent.clone());
+            }
+            self.add(log_id, Group::Wifi, log_title, Status::Skip, absent);
             return;
         }
         let keys = |bad: &[&WlanFacts]| bad.iter().map(|w| w.key.as_str()).collect::<Vec<_>>().join(", ");
-        let wrong: Vec<&WlanFacts> =
-            self.facts.wlan.iter().filter(|w| w.fw_version.as_deref() != Some(WLAN_FW)).collect();
-        if wrong.is_empty() {
-            self.add(id, Group::Wifi, title, Status::Pass, WLAN_FW);
-        } else {
-            let found = wrong[0].fw_version.as_deref().unwrap_or("なし");
-            let detail = format!("{}: {found}（正: {WLAN_FW}）", keys(&wrong));
-            let ops = wrong
-                .iter()
-                .map(|w| SystemOp::String {
-                    path: self.cs(&format!("{NET_CLASS}\\{}", w.key)),
-                    name: "fwVersion".into(),
-                    value: WLAN_FW.into(),
-                })
-                .collect();
-            self.add(id, Group::Wifi, title, Status::Fail, detail);
-            self.repair(&format!("fwVersion を {WLAN_FW} にする"), ops);
+        if let Some(expected_fw) = wlan_cfg.expected_fw_version.as_deref() {
+            let wrong: Vec<&WlanFacts> =
+                self.facts.wlan.iter().filter(|w| w.fw_version.as_deref() != Some(expected_fw)).collect();
+            if wrong.is_empty() {
+                self.add(id, Group::Wifi, title, Status::Pass, expected_fw);
+            } else {
+                let found = wrong[0].fw_version.as_deref().unwrap_or("なし");
+                let detail = format!("{}: {found}（正: {expected_fw}）", keys(&wrong));
+                let ops = wrong
+                    .iter()
+                    .map(|w| SystemOp::String {
+                        path: self.cs(&format!("{NET_CLASS}\\{}", w.key)),
+                        name: "fwVersion".into(),
+                        value: expected_fw.into(),
+                    })
+                    .collect();
+                self.add(id, Group::Wifi, title, Status::Fail, detail);
+                self.repair(&format!("fwVersion を {expected_fw} にする"), ops);
+            }
         }
         let noisy: Vec<&WlanFacts> = self.facts.wlan.iter().filter(|w| w.debug_log.unwrap_or(0) != 0).collect();
         if noisy.is_empty() {
@@ -941,14 +1026,22 @@ impl Builder<'_> {
 
     fn system(&mut self) {
         let group = Group::System;
-        let (id, title) = ("sleep_study", "SleepStudyDisabled");
-        if self.facts.sleep_study_disabled == Some(1) {
-            self.add(id, group, title, Status::Pass, "1（0xA0 を防止）");
-        } else {
-            let found = self.facts.sleep_study_disabled.map_or("なし".to_owned(), |v| v.to_string());
-            let op = SystemOp::dword(self.cs("Control\\Power"), "SleepStudyDisabled", 1);
-            self.add(id, group, title, Status::Fail, format!("{found}（正: 1）。バグチェック 0xA0 の原因になります"));
-            self.repair("SleepStudyDisabled を 1 にする", vec![op]);
+        if self.profile.doctor.require_sleep_study_disabled {
+            let (id, title) = ("sleep_study", "SleepStudyDisabled");
+            if self.facts.sleep_study_disabled == Some(1) {
+                self.add(id, group, title, Status::Pass, "1（0xA0 を防止）");
+            } else {
+                let found = self.facts.sleep_study_disabled.map_or("なし".to_owned(), |v| v.to_string());
+                let op = SystemOp::dword(self.cs("Control\\Power"), "SleepStudyDisabled", 1);
+                self.add(
+                    id,
+                    group,
+                    title,
+                    Status::Fail,
+                    format!("{found}（正: 1）。バグチェック 0xA0 の原因になります"),
+                );
+                self.repair("SleepStudyDisabled を 1 にする", vec![op]);
+            }
         }
         self.sam();
         self.sysprep();
@@ -1048,43 +1141,101 @@ impl Builder<'_> {
 
     fn hardware(&mut self) {
         let group = Group::Hardware;
+        let pnp_rules: Vec<_> = self
+            .profile
+            .doctor
+            .pnp
+            .iter()
+            .filter(|r| self.profile.gpu.epinephrine_supported || r.key != "epinephrine")
+            .cloned()
+            .collect();
+        let has_qup = !self.profile.doctor.qup_services.is_empty();
+        let qup_label = if self.profile.doctor.qup_label.is_empty() {
+            "OSS QUPv3".to_owned()
+        } else {
+            self.profile.doctor.qup_label.clone()
+        };
+        let fp_cfg = self.profile.doctor.fingerprint.clone();
+        let generic_classes = self.profile.doctor.check_generic_classes;
+
         let Some(online) = &self.facts.online else {
-            let extra = [("qup_oss", "OSS QUPv3 (spacewar-qup)"), ("fingerprint", "指紋認証 (Windows Hello)")];
-            for (id, title) in std::iter::once(("cpu_cores", "CPU コア数")).chain(PNP.map(|p| (p.0, p.1))).chain(extra)
-            {
-                self.add(id, group, title, Status::Skip, "動作中の端末でだけ確認できます");
+            self.add("cpu_cores", group, "CPU コア数", Status::Skip, "動作中の端末でだけ確認できます");
+            if generic_classes {
+                self.add(
+                    "display_adapter",
+                    group,
+                    "ディスプレイ / GPU",
+                    Status::Skip,
+                    "動作中の端末でだけ確認できます",
+                );
+                self.add(
+                    "net_adapter",
+                    group,
+                    "ネットワークアダプター",
+                    Status::Skip,
+                    "動作中の端末でだけ確認できます",
+                );
+                self.add("battery", group, "バッテリー", Status::Skip, "動作中の端末でだけ確認できます");
+            }
+            for rule in &pnp_rules {
+                self.add(&rule.key, group, &rule.title, Status::Skip, "動作中の端末でだけ確認できます");
+            }
+            if has_qup {
+                self.add("qup_oss", group, &qup_label, Status::Skip, "動作中の端末でだけ確認できます");
+            }
+            if let Some(fp) = &fp_cfg {
+                self.add("fingerprint", group, &fp.label, Status::Skip, "動作中の端末でだけ確認できます");
             }
             return;
         };
-        let status = if online.cpus == 8 { Status::Pass } else { Status::Warn };
-        self.add("cpu_cores", group, "CPU コア数", status, format!("{} コア", online.cpus));
-        let touch_ok = online
-            .pnp
-            .iter()
-            .find(|p| p.key == "touch")
-            .is_some_and(|p| p.id.is_some() && p.status.as_deref() == Some("OK"));
-        for (key, title, pattern) in PNP {
-            let found = online.pnp.iter().find(|p| p.key == key).filter(|p| p.id.is_some());
-            let gpu = key == "epinephrine";
+        let cpu_status = match self.profile.doctor.expected_cpus {
+            Some(expected) if online.cpus != expected => Status::Warn,
+            _ => Status::Pass,
+        };
+        let mut cpu_detail = format!("{} コア", online.cpus);
+        if let Some(mb) = online.total_ram_mb {
+            let gib = mb as f64 / 1024.0;
+            cpu_detail.push_str(&format!(" / 利用可能 RAM {gib:.1} GiB"));
+        }
+        self.add("cpu_cores", group, "CPU コア数", cpu_status, cpu_detail);
+        if let (Some(mb), Some(expected_gb)) = (online.total_ram_mb, self.profile.storage.ram_gb) {
+            // Qualcomm TZ/HYP/PIL typically reserves ~1.0-1.6 GiB on WoA.
+            let expected_mb = u64::from(expected_gb) * 1024;
+            let min_ok = expected_mb.saturating_sub(2600);
+            let max_ok = expected_mb + 512;
+            if mb < min_ok || mb > max_ok {
+                let gib = mb as f64 / 1024.0;
+                self.add(
+                    "ram_variant",
+                    group,
+                    "RAM 容量バリアント",
+                    Status::Warn,
+                    format!(
+                        "利用可能 RAM {gib:.1} GiB（選択プロファイル想定: {expected_gb}GB モデル）。別容量バリアントのプロファイルを確認してください"
+                    ),
+                );
+            }
+        }
+        for rule in &pnp_rules {
+            let found = online.pnp.iter().find(|p| p.key == rule.key).filter(|p| p.id.is_some());
             let Some(device) = found else {
-                if gpu {
-                    self.add(
-                        key,
-                        group,
-                        title,
-                        Status::Warn,
-                        "ACPI\\AKAT0001 がありません（v33-akat より前の DSDT？）",
-                    );
-                } else if key == "tscp" && touch_ok {
-                    self.add(
-                        key,
-                        group,
-                        title,
-                        Status::Skip,
-                        "未検出（FT3680 SPI 単体動作 / 新 DSDT では不要）",
-                    );
+                if let Some(other_key) = rule.skip_if_ok_key.as_deref()
+                    && online
+                        .pnp
+                        .iter()
+                        .find(|p| p.key == other_key)
+                        .is_some_and(|p| p.id.is_some() && p.status.as_deref() == Some("OK"))
+                {
+                    let hint = rule.skip_hint.as_deref().unwrap_or("未検出（別デバイスが動作中のため不要）");
+                    self.add(&rule.key, group, &rule.title, Status::Skip, hint);
+                } else if rule.missing_is_warn {
+                    let hint =
+                        rule.missing_hint.clone().unwrap_or_else(|| format!("見つかりません（{}）", rule.pattern));
+                    self.add(&rule.key, group, &rule.title, Status::Warn, hint);
                 } else {
-                    self.add(key, group, title, Status::Fail, format!("見つかりません（{pattern}）"));
+                    let hint =
+                        rule.missing_hint.clone().unwrap_or_else(|| format!("見つかりません（{}）", rule.pattern));
+                    self.add(&rule.key, group, &rule.title, Status::Fail, hint);
                 }
                 continue;
             };
@@ -1100,19 +1251,164 @@ impl Builder<'_> {
             {
                 detail.push_str(&format!(" / {problem}"));
             }
-            // 21.x fails to start with 0xC0000182.
-            if gpu && !version.starts_with("20.") {
+            if let Some(major) = rule.gpu_expected_major.as_deref().filter(|m| !m.is_empty())
+                && !version.starts_with(major)
+            {
                 status = Status::Fail;
-                detail.push_str("（20.x が必要）");
+                detail.push_str(&format!("（{major}x が必要）"));
             }
-            self.add(key, group, title, status, detail);
+            self.add(&rule.key, group, &rule.title, status, detail);
         }
-        self.qup_oss(online);
-        self.fingerprint(online);
+        if generic_classes {
+            self.generic_classes(online);
+        }
+        if has_qup {
+            self.qup_oss(online, &qup_label);
+        }
+        if let Some(fp) = &fp_cfg {
+            self.fingerprint(online, fp);
+        }
+        if self.profile.doctor.check_pnp_errors && (generic_classes || !online.pnp_errors.is_empty()) {
+            self.pnp_errors(online);
+        }
     }
 
-    fn qup_oss(&mut self, online: &OnlineFacts) {
-        let (id, title, group) = ("qup_oss", "OSS QUPv3 (spacewar-qup)", Group::Hardware);
+    fn generic_classes(&mut self, online: &OnlineFacts) {
+        let group = Group::Hardware;
+        // Display / GPU
+        if online.display_adapters.is_empty() {
+            self.add(
+                "display_adapter",
+                group,
+                "ディスプレイ / GPU",
+                Status::Warn,
+                "Display クラスのデバイスが見つかりません",
+            );
+        } else if let Some(ok_gpu) = online.display_adapters.iter().find(|d| {
+            d.status.as_deref() == Some("OK")
+                && !d.service.as_deref().unwrap_or("").eq_ignore_ascii_case("BasicDisplay")
+        }) {
+            let name = ok_gpu.name.as_deref().unwrap_or("GPU");
+            let ver = ok_gpu.version.as_deref().filter(|v| !v.is_empty());
+            let detail = match ver {
+                Some(v) => format!("OK / {name} / {v}"),
+                None => format!("OK / {name}"),
+            };
+            self.add("display_adapter", group, "ディスプレイ / GPU", Status::Pass, detail);
+        } else if let Some(basic) = online
+            .display_adapters
+            .iter()
+            .find(|d| d.service.as_deref().unwrap_or("").eq_ignore_ascii_case("BasicDisplay"))
+        {
+            self.add(
+                "display_adapter",
+                group,
+                "ディスプレイ / GPU",
+                Status::Warn,
+                format!(
+                    "{} で動作中（GPU ドライバー未導入）",
+                    basic.name.as_deref().unwrap_or("Microsoft Basic Display")
+                ),
+            );
+        } else {
+            let first = &online.display_adapters[0];
+            let detail = format!(
+                "{} / {} / {}",
+                first.status.as_deref().unwrap_or("不明"),
+                first.name.as_deref().unwrap_or("Display"),
+                first.problem.as_deref().unwrap_or("")
+            );
+            self.add("display_adapter", group, "ディスプレイ / GPU", Status::Fail, detail.trim_end_matches(" / "));
+        }
+
+        // Physical Network adapters
+        if online.net_adapters.is_empty() {
+            self.add(
+                "net_adapter",
+                group,
+                "ネットワークアダプター",
+                Status::Warn,
+                "物理ネットワークアダプターが検出されていません",
+            );
+        } else if let Some(ok_net) = online.net_adapters.iter().find(|d| d.status.as_deref() == Some("OK")) {
+            let name = ok_net.name.as_deref().unwrap_or("Network");
+            let ver = ok_net.version.as_deref().filter(|v| !v.is_empty());
+            let detail = match ver {
+                Some(v) => format!("OK / {name} / {v}"),
+                None => format!("OK / {name}"),
+            };
+            self.add("net_adapter", group, "ネットワークアダプター", Status::Pass, detail);
+        } else {
+            let first = &online.net_adapters[0];
+            self.add(
+                "net_adapter",
+                group,
+                "ネットワークアダプター",
+                Status::Fail,
+                format!(
+                    "{} / {}",
+                    first.name.as_deref().unwrap_or("Network"),
+                    first.problem.as_deref().unwrap_or(first.status.as_deref().unwrap_or("Error"))
+                ),
+            );
+        }
+
+        // Battery
+        if online.batteries.is_empty() {
+            self.add("battery", group, "バッテリー", Status::Warn, "バッテリーデバイスが検出されていません");
+        } else if let Some(bad) = online.batteries.iter().find(|d| d.status.as_deref() != Some("OK")) {
+            self.add(
+                "battery",
+                group,
+                "バッテリー",
+                Status::Fail,
+                format!(
+                    "{} / {}",
+                    bad.name.as_deref().unwrap_or("Battery"),
+                    bad.problem.as_deref().unwrap_or(bad.status.as_deref().unwrap_or("Error"))
+                ),
+            );
+        } else {
+            let names: Vec<&str> = online.batteries.iter().filter_map(|b| b.name.as_deref()).collect();
+            let detail = if names.is_empty() { "OK".to_owned() } else { format!("OK / {}", names.join(" / ")) };
+            self.add("battery", group, "バッテリー", Status::Pass, detail);
+        }
+    }
+
+    fn pnp_errors(&mut self, online: &OnlineFacts) {
+        let (id, title, group) = ("pnp_errors", "デバイスマネージャー異常", Group::Hardware);
+        if online.pnp_errors.is_empty() {
+            self.add(id, group, title, Status::Pass, "異常デバイスなし");
+            return;
+        }
+        let items: Vec<String> = online
+            .pnp_errors
+            .iter()
+            .take(5)
+            .map(|e| {
+                let name = e.name.as_deref().or(e.id.as_deref()).unwrap_or("不明");
+                match e.problem.as_deref().filter(|p| !p.is_empty()) {
+                    Some(p) => format!("{name} ({p})"),
+                    None => name.to_owned(),
+                }
+            })
+            .collect();
+        let more = if online.pnp_errors.len() > 5 {
+            format!(" 他 {} 件", online.pnp_errors.len() - 5)
+        } else {
+            String::new()
+        };
+        self.add(
+            id,
+            group,
+            title,
+            Status::Warn,
+            format!("{} 件: {}{more}", online.pnp_errors.len(), items.join(" / ")),
+        );
+    }
+
+    fn qup_oss(&mut self, online: &OnlineFacts, title: &str) {
+        let (id, group) = ("qup_oss", Group::Hardware);
         let installed: Vec<&QupFacts> =
             online.qup.iter().filter(|q| q.ok_count + q.disabled_count + q.fault_count > 0).collect();
         if installed.is_empty() {
@@ -1143,26 +1439,26 @@ impl Builder<'_> {
         self.add(id, group, title, Status::Warn, format!("動作中のインスタンスがありません: {}", inactive.join(", ")));
     }
 
-    fn fingerprint(&mut self, online: &OnlineFacts) {
-        let (id, title, group) = ("fingerprint", "指紋認証 (Windows Hello)", Group::Hardware);
+    fn fingerprint(&mut self, online: &OnlineFacts, cfg: &crate::profile::FingerprintProfile) {
+        let (id, group) = ("fingerprint", Group::Hardware);
         let Some(fp) = online.fingerprint.as_ref().filter(|f| f.present) else {
-            self.add(id, group, title, Status::Skip, "未導入（任意 OSS ドライバー）");
+            self.add(id, group, &cfg.label, Status::Skip, "未導入（任意 OSS ドライバー）");
             return;
         };
         let state = fp.status.as_deref().unwrap_or("不明");
         if state != "OK" {
-            let mut detail = format!("{state} / {}", fp.name.as_deref().unwrap_or("SpacewarFpWbdi"));
+            let mut detail = format!("{state} / {}", fp.name.as_deref().unwrap_or(&cfg.service));
             if let Some(ver) = fp.version.as_deref().filter(|v| !v.is_empty()) {
                 detail.push_str(&format!(" / {ver}"));
             }
             if let Some(problem) = fp.problem.as_deref().filter(|p| !p.is_empty()) {
                 detail.push_str(&format!(" / {problem}"));
             }
-            self.add(id, group, title, Status::Fail, detail);
+            self.add(id, group, &cfg.label, Status::Fail, detail);
             return;
         }
         if !fp.engine_adapter {
-            self.add(id, group, title, Status::Fail, "SpacewarEngineAdapter.dll が見つかりません");
+            self.add(id, group, &cfg.label, Status::Fail, format!("{} が見つかりません", cfg.engine_adapter_dll));
             return;
         }
         let wbio_ok = fp.wbio_srvc.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("Running"));
@@ -1175,22 +1471,27 @@ impl Builder<'_> {
             }
             if !fod_ok {
                 let s = fp.fod_overlay.as_deref().filter(|s| !s.is_empty()).unwrap_or("未検出");
-                stopped.push(format!("SpacewarFodOverlay ({s})"));
+                stopped.push(format!("{} ({s})", cfg.overlay_service));
             }
-            self.add(id, group, title, Status::Warn, format!("サービスが停止しています: {}", stopped.join("、")));
+            self.add(id, group, &cfg.label, Status::Warn, format!("サービスが停止しています: {}", stopped.join("、")));
             return;
         }
         let drv = match fp.version.as_deref().filter(|v| !v.is_empty()) {
-            Some(ver) => format!("SpacewarFpWbdi {ver}"),
-            None => "SpacewarFpWbdi".to_owned(),
+            Some(ver) => format!("{} {ver}", cfg.service),
+            None => cfg.service.clone(),
         };
-        self.add(id, group, title, Status::Pass, format!("OK / {drv} / WbioSrvc・FOD オーバーレイ動作中"));
+        self.add(id, group, &cfg.label, Status::Pass, format!("OK / {drv} / WbioSrvc・FOD オーバーレイ動作中"));
     }
 }
 
 /// Judges the facts.
 pub fn evaluate(facts: &Snapshot, target: &WinTarget) -> Report {
-    let mut builder = Builder { facts, checks: Vec::new() };
+    evaluate_with_profile(facts, target, &DeviceProfile::spacewar())
+}
+
+/// Judges the facts against `profile`.
+pub fn evaluate_with_profile(facts: &Snapshot, target: &WinTarget, profile: &DeviceProfile) -> Report {
+    let mut builder = Builder { facts, profile, checks: Vec::new() };
     builder.bcd();
     builder.devices();
     builder.services();
@@ -1201,14 +1502,24 @@ pub fn evaluate(facts: &Snapshot, target: &WinTarget) -> Report {
         target: target.label(),
         offline: facts.offline,
         control_set: facts.control_set.clone(),
+        profile_id: profile.id.clone(),
         checks: builder.checks,
     }
 }
 
 /// Reads and judges in one step.
 pub fn diagnose(shell: &PowerShell, target: &WinTarget) -> Result<(Snapshot, Report)> {
-    let facts = collect(shell, target)?;
-    let report = evaluate(&facts, target);
+    diagnose_with_profile(shell, target, &DeviceProfile::spacewar())
+}
+
+/// Reads and judges in one step for `profile`.
+pub fn diagnose_with_profile(
+    shell: &PowerShell,
+    target: &WinTarget,
+    profile: &DeviceProfile,
+) -> Result<(Snapshot, Report)> {
+    let facts = collect_with_profile(shell, target, profile)?;
+    let report = evaluate_with_profile(&facts, target, profile);
     Ok((facts, report))
 }
 
@@ -1219,17 +1530,28 @@ pub fn repair_ops(
     selected: &[String],
     backup: Option<&ConfigBackup>,
 ) -> Result<Vec<SystemOp>> {
+    repair_ops_with_profile(facts, report, selected, backup, &DeviceProfile::spacewar())
+}
+
+pub fn repair_ops_with_profile(
+    facts: &Snapshot,
+    report: &Report,
+    selected: &[String],
+    backup: Option<&ConfigBackup>,
+    profile: &DeviceProfile,
+) -> Result<Vec<SystemOp>> {
     if !facts.spacewar {
-        return Err(Error::blocked(
-            "この Windows に Nothing Phone (1) のハードウェアが見つかりません。別の PC の可能性があるため変更しません",
-        ));
+        return Err(Error::blocked(format!(
+            "この Windows に {} のハードウェアが見つかりません。別の PC の可能性があるため変更しません",
+            profile.display_name
+        )));
     }
     let (mut imports, mut ops) = (Vec::new(), Vec::new());
     for id in selected {
         let check = report.check(id).ok_or_else(|| Error::invalid(format!("診断項目がありません: {id}")))?;
         let repair =
             check.repair.as_ref().ok_or_else(|| Error::invalid(format!("{} には自動修復がありません", check.title)))?;
-        if let Some(name) = repair.needs_backup {
+        if let Some(name) = repair.needs_backup.as_deref() {
             match backup.and_then(|b| b.files.get(name)) {
                 Some(text) => {
                     imports.push(SystemOp::Import { file: name.to_owned(), text: map_reg_file(name, text, facts)? })
@@ -1342,8 +1664,15 @@ impl ConfigBackup {
 
     /// Everything the backup can restore, whatever the diagnosis says.
     pub fn restore_ops(&self, facts: &Snapshot) -> Result<Vec<SystemOp>> {
+        self.restore_ops_with_profile(facts, &DeviceProfile::spacewar())
+    }
+
+    pub fn restore_ops_with_profile(&self, facts: &Snapshot, profile: &DeviceProfile) -> Result<Vec<SystemOp>> {
         if !facts.spacewar {
-            return Err(Error::blocked("この Windows に Nothing Phone (1) のハードウェアが見つかりません"));
+            return Err(Error::blocked(format!(
+                "この Windows に {} のハードウェアが見つかりません",
+                profile.display_name
+            )));
         }
         self.files
             .iter()
@@ -1354,9 +1683,14 @@ impl ConfigBackup {
     }
 
     /// Reads the keys from the target and saves them in a new folder below `parent`.
-    pub(crate) fn create(shell: &PowerShell, target: &WinTarget, parent: &Path) -> Result<(Self, Vec<String>)> {
-        let exported: Exported = shell.run(target, Script::ConfigBackup, backup_params())?;
-        let dir = parent.join(format!("spacewar-config-{}", crate::logging::stamp()));
+    pub(crate) fn create_with_profile(
+        shell: &PowerShell,
+        target: &WinTarget,
+        parent: &Path,
+        profile: &DeviceProfile,
+    ) -> Result<(Self, Vec<String>)> {
+        let exported: Exported = shell.run(target, Script::ConfigBackup, backup_params_for(profile))?;
+        let dir = parent.join(format!("{}-{}", profile.config_backup_prefix(), crate::logging::stamp()));
         std::fs::create_dir_all(&dir).map_err(|e| Error::io(dir.display(), e))?;
         let mut hashes = BTreeMap::new();
         let mut files = BTreeMap::new();
@@ -1385,14 +1719,21 @@ impl ConfigBackup {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn backup_params() -> serde_json::Value {
+    backup_params_for(&DeviceProfile::spacewar())
+}
+
+pub(crate) fn backup_params_for(profile: &DeviceProfile) -> serde_json::Value {
     // The script looks for the network class key itself: its number differs between installations.
     let keys: Vec<_> = ConfigFile::ALL
         .iter()
         .filter(|f| f.name != "wlan_net_class.reg")
         .map(|f| json!({ "file": f.name, "path": f.key }))
         .collect();
-    json!({ "keys": keys })
+    let wlan_pattern =
+        profile.doctor.wlan.as_ref().map(|w| w.driver_match_regex.as_str()).unwrap_or("Qualcomm|FastConnect");
+    json!({ "keys": keys, "wlan_pattern": wlan_pattern })
 }
 
 fn encode_utf16(text: &str) -> Vec<u8> {

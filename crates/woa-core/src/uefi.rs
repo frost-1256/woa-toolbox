@@ -9,12 +9,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::logging::Secret;
+use crate::profile::{DeviceProfile, UefiProfile};
 use crate::{Error, Result, sha256_hex};
 
 pub const REPOSITORY: &str = "frost-1256/Mu-Silicium";
 pub const MAIN_BRANCH: &str = "main";
 pub const ARTIFACT: &str = "uefi-spacewar";
-const WORKFLOW: &str = "spacewar.yml";
 /// First commit with the IRM fix. Older images need `numproc=4` or crash with 0x101.
 pub const IRM_FIX_COMMIT: &str = "200bed848af1feb2a10900ee1e0ca285c0ebb1b8";
 pub const IRM_TAG: &str = "irm-fix";
@@ -251,21 +251,27 @@ pub struct Build {
     pub commit: String,
     pub created_at: String,
     pub size: u64,
-    /// Contains the IRM fix. `None` when GitHub could not tell.
+    /// Contains the required fix (e.g. IRM fix on spacewar). `None` when not applicable or unknown.
     pub irm_fix: Option<bool>,
     #[serde(skip)]
     artifact_id: u64,
     #[serde(skip)]
     digest: Option<String>,
+    #[serde(skip)]
+    main_branch: String,
+    #[serde(skip)]
+    image_prefix: String,
 }
 
 impl Build {
     pub fn is_main(&self) -> bool {
-        self.branch == MAIN_BRANCH
+        let main = if self.main_branch.is_empty() { MAIN_BRANCH } else { self.main_branch.as_str() };
+        self.branch == main
     }
 
     pub fn image_name(&self) -> String {
-        format!("Mu-spacewar-run{}-{}.img", self.run_number, &self.commit[..self.commit.len().min(8)])
+        let prefix = if self.image_prefix.is_empty() { "Mu-spacewar" } else { self.image_prefix.as_str() };
+        format!("{prefix}-run{}-{}.img", self.run_number, &self.commit[..self.commit.len().min(8)])
     }
 }
 
@@ -274,25 +280,37 @@ pub struct Builds {
     pub builds: Vec<Build>,
     /// Newest commit of `main`. Differs from the newest build when `main` was not built since.
     pub main_head: Option<String>,
+    /// Label of the required fix check when configured by the device profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_fix_label: Option<String>,
 }
 
 impl Builds {
-    /// The newest build of `main` with the fix, else the newest one with the fix on another branch.
+    /// The newest recommended build. When a required fix commit is configured, prefers builds with that fix.
     pub fn recommended(&self) -> Option<&Build> {
-        let fixed = |b: &&Build| b.irm_fix == Some(true);
-        self.builds.iter().filter(fixed).find(|b| b.is_main()).or_else(|| self.builds.iter().find(fixed))
+        if self.required_fix_label.is_some() || self.builds.iter().any(|b| b.irm_fix.is_some()) {
+            let fixed = |b: &&Build| b.irm_fix == Some(true);
+            self.builds.iter().filter(fixed).find(|b| b.is_main()).or_else(|| self.builds.iter().find(fixed))
+        } else {
+            self.builds.iter().find(|b| b.is_main()).or_else(|| self.builds.first())
+        }
     }
 
     /// What the user has to know before choosing.
     pub fn warning(&self) -> Option<String> {
+        let has_fix_policy = self.required_fix_label.is_some() || self.builds.iter().any(|b| b.irm_fix.is_some());
+        if !has_fix_policy {
+            return None;
+        }
+        let label = self.required_fix_label.as_deref().unwrap_or("IRM 修正（0x101 対策）");
         let main = self.builds.iter().find(|b| b.is_main());
         match (main, self.recommended()) {
             (Some(m), _) if m.irm_fix == Some(true) => None,
             (_, Some(best)) => Some(format!(
-                "main には IRM 修正（0x101 対策）入りのビルドがまだありません。修正入りで最新なのは #{}（{}）です",
+                "main には {label}入りのビルドがまだありません。修正入りで最新なのは #{}（{}）です",
                 best.run_number, best.branch
             )),
-            _ => Some("IRM 修正（0x101 対策）入りのビルドが見つかりません".into()),
+            _ => Some(format!("{label}入りのビルドが見つかりません")),
         }
     }
 }
@@ -351,15 +369,29 @@ struct BranchCommit {
 pub struct GitHub<'a> {
     http: &'a dyn Http,
     token: Secret,
+    profile: UefiProfile,
 }
 
 impl<'a> GitHub<'a> {
     pub fn new(http: &'a dyn Http, token: Secret) -> Self {
-        Self { http, token }
+        Self::for_profile(http, token, DeviceProfile::spacewar().uefi)
+    }
+
+    pub fn for_profile(http: &'a dyn Http, token: Secret, profile: UefiProfile) -> Self {
+        Self { http, token, profile }
+    }
+
+    fn repo(&self) -> Result<&str> {
+        let repo = self.profile.repository.trim();
+        if repo.is_empty() {
+            return Err(Error::invalid("このデバイスプロファイルには UEFI の GitHub リポジトリが設定されていません"));
+        }
+        Ok(repo)
     }
 
     fn api<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let url = format!("https://api.github.com/repos/{REPOSITORY}/{path}");
+        let repo = self.repo()?;
+        let url = format!("https://api.github.com/repos/{repo}/{path}");
         let response = self.http.get(&url, Some(&self.token))?;
         match response.status {
             200 => serde_json::from_slice(&response.body)
@@ -370,8 +402,18 @@ impl<'a> GitHub<'a> {
 
     /// Successful builds whose artifact still exists, newest first.
     pub fn builds(&self) -> Result<Builds> {
-        let runs: RunList = self.api(&format!("actions/workflows/{WORKFLOW}/runs?status=success&per_page=30"))?;
-        let artifacts: ArtifactList = self.api(&format!("actions/artifacts?name={ARTIFACT}&per_page=50"))?;
+        if !self.profile.has_github() {
+            return Err(Error::invalid("このデバイスプロファイルには UEFI の GitHub Actions 設定がありません"));
+        }
+        let workflow = &self.profile.workflow;
+        let artifact_name = &self.profile.artifact;
+        let main_branch =
+            if self.profile.main_branch.trim().is_empty() { MAIN_BRANCH } else { self.profile.main_branch.trim() };
+        let image_prefix =
+            if self.profile.image_prefix.trim().is_empty() { "Mu-woa" } else { self.profile.image_prefix.trim() };
+
+        let runs: RunList = self.api(&format!("actions/workflows/{workflow}/runs?status=success&per_page=30"))?;
+        let artifacts: ArtifactList = self.api(&format!("actions/artifacts?name={artifact_name}&per_page=50"))?;
         let mut builds = Vec::new();
         for run in runs.workflow_runs {
             let artifact = artifacts
@@ -388,29 +430,33 @@ impl<'a> GitHub<'a> {
                     irm_fix: None,
                     artifact_id: artifact.id,
                     digest: artifact.digest.clone(),
+                    main_branch: main_branch.to_owned(),
+                    image_prefix: image_prefix.to_owned(),
                 });
             }
         }
-        // One request per commit; without a token GitHub allows only 60 an hour.
-        let mut known: Vec<(String, Option<bool>)> = Vec::new();
-        for build in &mut builds {
-            let answer = known.iter().find(|(c, _)| *c == build.commit).map(|(_, a)| *a);
-            build.irm_fix = match answer {
-                Some(answer) => answer,
-                None if known.len() < 8 => {
-                    let answer = self.contains_fix(&build.commit).ok();
-                    known.push((build.commit.clone(), answer));
-                    answer
-                }
-                None => None,
-            };
+        if let Some(fix_commit) = self.profile.required_fix_commit.as_deref().filter(|c| !c.is_empty()) {
+            // One request per commit; without a token GitHub allows only 60 an hour.
+            let mut known: Vec<(String, Option<bool>)> = Vec::new();
+            for build in &mut builds {
+                let answer = known.iter().find(|(c, _)| *c == build.commit).map(|(_, a)| *a);
+                build.irm_fix = match answer {
+                    Some(answer) => answer,
+                    None if known.len() < 8 => {
+                        let answer = self.contains_fix(fix_commit, &build.commit).ok();
+                        known.push((build.commit.clone(), answer));
+                        answer
+                    }
+                    None => None,
+                };
+            }
         }
-        let main_head = self.api::<Branch>(&format!("branches/{MAIN_BRANCH}")).ok().map(|b| b.commit.sha);
-        Ok(Builds { builds, main_head })
+        let main_head = self.api::<Branch>(&format!("branches/{main_branch}")).ok().map(|b| b.commit.sha);
+        Ok(Builds { builds, main_head, required_fix_label: self.profile.required_fix_label.clone() })
     }
 
-    fn contains_fix(&self, commit: &str) -> Result<bool> {
-        let result: Comparison = self.api(&format!("compare/{IRM_FIX_COMMIT}...{commit}"))?;
+    fn contains_fix(&self, fix_commit: &str, commit: &str) -> Result<bool> {
+        let result: Comparison = self.api(&format!("compare/{fix_commit}...{commit}"))?;
         Ok(matches!(result.status.as_str(), "identical" | "ahead"))
     }
 
@@ -421,7 +467,8 @@ impl<'a> GitHub<'a> {
                 "Actions の成果物のダウンロードには GitHub トークンが必要です（Actions の読み取り権限だけで十分です）",
             ));
         }
-        let url = format!("https://api.github.com/repos/{REPOSITORY}/actions/artifacts/{}/zip", build.artifact_id);
+        let repo = self.repo()?;
+        let url = format!("https://api.github.com/repos/{repo}/actions/artifacts/{}/zip", build.artifact_id);
         let mut response = self.http.get(&url, Some(&self.token))?;
         if (300..400).contains(&response.status) {
             let target = response

@@ -35,7 +35,31 @@ try {
     $out.bcd = $bcd
 
     $acpi = "$cs\Enum\ACPI"
-    $out.spacewar = [bool](@(Get-Names $acpi) -match 'IDP07325|^QCOM0A1B$|^AKAT0001$|^FTSX3680$')
+    $acpiNames = @(Get-Names $acpi)
+    $hwPattern = if ($P.hw_pattern) { [string]$P.hw_pattern } else { 'IDP07325|^QCOM0A1B$|^AKAT0001$|^FTSX3680$' }
+    $out.acpi_names = $acpiNames
+    $out.spacewar = [bool]($acpiNames -match $hwPattern)
+    $diskGib = $null
+    try {
+        if ($offline -and $P.sys_hive -match '^([A-Za-z]):\\') {
+            $d = Get-Partition -DriveLetter $Matches[1] -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue
+            if ($d -and $d.Size) { $diskGib = [int64][Math]::Floor($d.Size / 1GB) }
+        } elseif (-not $offline) {
+            $d = Get-Disk -Number 0 -ErrorAction SilentlyContinue
+            if ($d -and $d.Size) { $diskGib = [int64][Math]::Floor($d.Size / 1GB) }
+        }
+    } catch {}
+    $out.disk_gib = $diskGib
+    $disabledAcpi = @()
+    foreach ($aid in $acpiNames) {
+        foreach ($inst in @(Get-Names "$acpi\$aid")) {
+            $cf = Get-Dword "$acpi\$aid\$inst" 'ConfigFlags'
+            if ($null -ne $cf -and (($cf -band 1) -ne 0)) {
+                $disabledAcpi += [ordered]@{ id = $aid; instance = $inst; config_flags = $cf }
+            }
+        }
+    }
+    $out.disabled_acpi = @($disabledAcpi | Select-Object -First 24)
 
     $out.devices = @(foreach ($id in $P.devices) {
         $names = @(Get-Names "$acpi\$id")
@@ -74,11 +98,12 @@ try {
     })
 
     $net = "$cs\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}"
+    $wlanPattern = if ($P.wlan_pattern) { [string]$P.wlan_pattern } else { 'Qualcomm|WCN6750|FastConnect' }
     $out.wlan = @(foreach ($n in @(Get-Names $net)) {
         if ($n -notmatch '^\d{4}$') { continue }
         $desc = Get-Text "$net\$n" 'DriverDesc'
         $fw = Get-Text "$net\$n" 'fwVersion'
-        if ($desc -match 'Qualcomm|WCN6750|FastConnect' -or $fw) {
+        if ($desc -match $wlanPattern -or $fw) {
             [ordered]@{ key = $n; desc = $desc; fw_version = $fw; debug_log = (Get-Dword "$net\$n" 'GlobalDebugLogOutput') }
         }
     })
@@ -122,8 +147,11 @@ try {
                 -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
             if ($null -ne $v) { [string]$v } else { $null }
         }
-        $adspHit = $all | Where-Object { $_.InstanceId -like 'ACPI\QCOM0A1B\*' } |
-            Sort-Object { [string]$_.Status -ne 'OK' } | Select-Object -First 1
+        $adspPattern = if ($P.adsp_pattern) { [string]$P.adsp_pattern } else { 'ACPI\QCOM0A1B\*' }
+        $adspHit = if ($adspPattern) {
+            $all | Where-Object { $_.InstanceId -like $adspPattern } |
+                Sort-Object { [string]$_.Status -ne 'OK' } | Select-Object -First 1
+        } else { $null }
         $adsp = if ($adspHit) {
             [ordered]@{
                 status = [string]$adspHit.Status
@@ -131,7 +159,8 @@ try {
                 name = $adspHit.FriendlyName
             }
         } else { $null }
-        $qup = @(foreach ($svc in 'EpiI2c', 'EpiI2cSpb', 'EpiUart', 'EpiGpi', 'EpiSpi') {
+        $qupSvcs = if ($P.qup_services) { @($P.qup_services) } else { @('EpiI2c', 'EpiI2cSpb', 'EpiUart', 'EpiGpi', 'EpiSpi') }
+        $qup = @(foreach ($svc in $qupSvcs) {
             $devs = @($all | Where-Object { $_.Service -eq $svc })
             $ok = @($devs | Where-Object { [string]$_.Status -eq 'OK' })
             $disabled = @($devs | Where-Object { [string]$_.Status -ne 'OK' -and [string]$_.Problem -eq 'CM_PROB_DISABLED' })
@@ -145,22 +174,53 @@ try {
                 version = if ($first) { & $drvVer $first.InstanceId } else { $null }
             }
         })
-        $fpHit = $all | Where-Object { $_.Service -eq 'SpacewarFpWbdi' -or $_.InstanceId -like 'ROOT\BIOMETRIC\*' } |
+        $fpSvc = if ($P.fingerprint -and $P.fingerprint.service) { [string]$P.fingerprint.service } else { 'SpacewarFpWbdi' }
+        $fpDll = if ($P.fingerprint -and $P.fingerprint.engine_adapter_dll) { [string]$P.fingerprint.engine_adapter_dll } else { 'SpacewarEngineAdapter.dll' }
+        $fpOverlay = if ($P.fingerprint -and $P.fingerprint.overlay_service) { [string]$P.fingerprint.overlay_service } else { 'SpacewarFodOverlay' }
+        $fpHit = $all | Where-Object { $_.Service -eq $fpSvc -or $_.InstanceId -like 'ROOT\BIOMETRIC\*' } |
             Sort-Object { [string]$_.Status -ne 'OK' } | Select-Object -First 1
         $wbio = Get-Service -Name 'WbioSrvc' -ErrorAction SilentlyContinue
-        $fod = Get-Service -Name 'SpacewarFodOverlay' -ErrorAction SilentlyContinue
+        $fod = Get-Service -Name $fpOverlay -ErrorAction SilentlyContinue
         $fingerprint = [ordered]@{
             present = [bool]$fpHit
             status = if ($fpHit) { [string]$fpHit.Status } else { $null }
             problem = if ($fpHit) { [string]$fpHit.Problem } else { $null }
             name = if ($fpHit) { $fpHit.FriendlyName } else { $null }
             version = if ($fpHit) { & $drvVer $fpHit.InstanceId } else { $null }
-            engine_adapter = [bool](Test-Path (Join-Path $env:SystemRoot 'System32\WinBioPlugIns\SpacewarEngineAdapter.dll'))
+            engine_adapter = [bool](Test-Path (Join-Path $env:SystemRoot "System32\WinBioPlugIns\$fpDll"))
             wbio_srvc = if ($wbio) { [string]$wbio.Status } else { $null }
             fod_overlay = if ($fod) { [string]$fod.Status } else { $null }
         }
+        $classRow = {
+            param($d)
+            [ordered]@{
+                id = $d.InstanceId
+                name = $d.FriendlyName
+                status = [string]$d.Status
+                problem = [string]$d.Problem
+                service = [string]$d.Service
+                version = & $drvVer $d.InstanceId
+            }
+        }
+        $displayAdapters = @($all | Where-Object { $_.Class -eq 'Display' } | ForEach-Object { & $classRow $_ })
+        $netAdapters = @($all | Where-Object {
+            $_.Class -eq 'Net' -and $_.InstanceId -notlike 'ROOT\*' -and $_.InstanceId -notlike 'SWD\*' -and $_.InstanceId -notlike 'BTH\*'
+        } | Select-Object -First 8 | ForEach-Object { & $classRow $_ })
+        $batteries = @($all | Where-Object { $_.Class -eq 'Battery' } | Select-Object -First 4 | ForEach-Object { & $classRow $_ })
+        $pnpErrors = @($all | Where-Object {
+            [string]$_.Status -eq 'Error' -and [string]$_.Problem -ne 'CM_PROB_DISABLED'
+        } | Select-Object -First 12 | ForEach-Object {
+            [ordered]@{
+                id = $_.InstanceId
+                name = $_.FriendlyName
+                class = [string]$_.Class
+                problem = [string]$_.Problem
+            }
+        })
+        $csInfo = Get-CimInstance Win32_ComputerSystem
         $out.online = [ordered]@{
-            cpus = [int64](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+            cpus = [int64]$csInfo.NumberOfLogicalProcessors
+            total_ram_mb = [int64][Math]::Round($csInfo.TotalPhysicalMemory / 1MB)
             pnp = @(foreach ($item in $P.pnp) {
                 $hit = $all | Where-Object { $_.InstanceId -like $item.match } |
                     Sort-Object { [string]$_.Status -ne 'OK' } | Select-Object -First 1
@@ -177,6 +237,10 @@ try {
             adsp = $adsp
             qup = $qup
             fingerprint = $fingerprint
+            display_adapters = $displayAdapters
+            net_adapters = $netAdapters
+            batteries = $batteries
+            pnp_errors = $pnpErrors
         }
     }
 } finally {

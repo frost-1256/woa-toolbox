@@ -238,9 +238,10 @@ fn environment(app: &mut App, ui: &mut Ui) {
     );
     if app.elevated == Some(false) {
         let shown_in_disk = matches!(app.phone.as_ref().map(|i| &i.mass_storage), Some(MassStorage::On(_)))
-            && app.volumes.as_ref().is_some_and(|v| {
-                v.gadget.is_none() && v.gadget_disks == 0 && v.offline_gadget_disks == 1
-            });
+            && app
+                .volumes
+                .as_ref()
+                .is_some_and(|v| v.gadget.is_none() && v.gadget_disks == 0 && v.offline_gadget_disks == 1);
         if !shown_in_disk {
             ui.add_space(4.0);
             if super::task_button(app, ui, Task::Elevate, "管理者として再起動", false) {

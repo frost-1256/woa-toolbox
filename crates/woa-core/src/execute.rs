@@ -10,6 +10,7 @@ use crate::doctor::{self, Applied, ConfigBackup, Status, SystemOp};
 use crate::epinephrine;
 use crate::logging::AuditLog;
 use crate::plan::{Action, Binding, ConfirmedPlan};
+use crate::profile::DeviceProfile;
 use crate::runner::CommandRunner;
 use crate::uefi::Library;
 use crate::winrm::{PowerShell, WinTarget};
@@ -206,14 +207,14 @@ impl Executor {
                     folder: Some(before.dir),
                 })
             }
-            Action::Repair { target, selected, config, ops } => {
+            Action::Repair { target, selected, config, ops, profile } => {
                 report(Progress::note("現在の状態を確認しています"));
-                let (facts, before) = doctor::diagnose(&self.shell(), &target)?;
-                let now = doctor::repair_ops(&facts, &before, &selected, config.as_ref())
+                let (facts, before) = doctor::diagnose_with_profile(&self.shell(), &target, &profile)?;
+                let now = doctor::repair_ops_with_profile(&facts, &before, &selected, config.as_ref(), &profile)
                     .map_err(|e| Error::stale(e.to_string()))?;
-                self.apply(&target, &facts.control_set, &ops, &now, report)?;
+                self.apply(&target, &facts.control_set, &ops, &now, &profile, report)?;
                 report(Progress::note("もう一度診断しています"));
-                let (_, after) = doctor::diagnose(&self.shell(), &target)?;
+                let (_, after) = doctor::diagnose_with_profile(&self.shell(), &target, &profile)?;
                 let left: Vec<String> = selected
                     .iter()
                     .filter_map(|id| after.check(id))
@@ -226,9 +227,10 @@ impl Executor {
                     Err(Error::Io(format!("適用しましたが、再診断でまだ正常ではありません: {}", left.join(" / "))))
                 }
             }
-            Action::ConfigBackup { target } => {
+            Action::ConfigBackup { target, profile } => {
                 report(Progress::note("レジストリを書き出しています"));
-                let (saved, skipped) = ConfigBackup::create(&self.shell(), &target, &config_dir(&self.data_dir))?;
+                let (saved, skipped) =
+                    ConfigBackup::create_with_profile(&self.shell(), &target, &config_dir(&self.data_dir), &profile)?;
                 let mut lines =
                     vec![format!("{} 個のキーを {} に保存しました", saved.files.len(), saved.dir.display())];
                 if !skipped.is_empty() {
@@ -236,18 +238,18 @@ impl Executor {
                 }
                 Ok(Outcome { lines, folder: Some(saved.dir) })
             }
-            Action::ConfigRestore { target, config, ops } => {
+            Action::ConfigRestore { target, config, ops, profile } => {
                 report(Progress::note("現在の状態を確認しています"));
-                let facts = doctor::collect(&self.shell(), &target)?;
-                let now = config.restore_ops(&facts)?;
-                self.apply(&target, &facts.control_set, &ops, &now, report)?;
+                let facts = doctor::collect_with_profile(&self.shell(), &target, &profile)?;
+                let now = config.restore_ops_with_profile(&facts, &profile)?;
+                self.apply(&target, &facts.control_set, &ops, &now, &profile, report)?;
                 Ok(Outcome::line("構成を書き戻しました。端末を再起動すると反映されます"))
             }
-            Action::Driver { target, change, ops } => {
+            Action::Driver { target, change, ops, profile } => {
                 report(Progress::note("現在の状態を確認しています"));
-                let facts = epinephrine::collect(&self.shell(), &target)?;
-                let now = epinephrine::change_ops(&facts, &change)?;
-                let applied = self.apply(&target, &facts.control_set, &ops, &now, report)?;
+                let facts = epinephrine::collect_with_profile(&self.shell(), &target, &profile)?;
+                let now = epinephrine::change_ops_with_profile(&facts, &change, &profile)?;
+                let applied = self.apply(&target, &facts.control_set, &ops, &now, &profile, report)?;
                 let mut outcome = Outcome::line(format!("{}: 完了しました", change.title()));
                 if applied.done.iter().any(|l| l == "restart required") {
                     outcome.lines.push("Windows の再起動が必要です".into());
@@ -269,24 +271,26 @@ impl Executor {
         control_set: &str,
         planned: &[SystemOp],
         now: &[SystemOp],
+        profile: &DeviceProfile,
         report: &mut Report<'_>,
     ) -> Result<Applied> {
         if planned != now {
             return Err(Error::stale("Windows の状態が計画を作ったときから変わっています"));
         }
         report(Progress::note(format!("{} 件の変更を適用しています", planned.len())));
-        apply_checked(&self.shell(), target, control_set, planned, Some(&self.log))
+        apply_checked_with_profile(&self.shell(), target, control_set, planned, profile, Some(&self.log))
     }
 }
 
-pub(crate) fn apply_checked(
+pub(crate) fn apply_checked_with_profile(
     shell: &PowerShell,
     target: &WinTarget,
     control_set: &str,
     ops: &[SystemOp],
+    profile: &DeviceProfile,
     log: Option<&AuditLog>,
 ) -> Result<Applied> {
-    let applied = doctor::apply(shell, target, control_set, ops)?;
+    let applied = doctor::apply_with_profile(shell, target, control_set, ops, profile)?;
     if let Some(log) = log {
         log.info(format!("適用した変更:\n{}", applied.done.join("\n")));
     }

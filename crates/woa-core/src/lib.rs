@@ -1,4 +1,4 @@
-//! UI-independent core of WoA Toolbox for the Nothing Phone (1) (`spacewar` / SM7325).
+//! UI-independent core of WoA Toolbox for Qualcomm Windows on ARM devices.
 //!
 //! Every write goes through [`plan::OperationPlan`]: plan, preview, confirm, execute. The GUI is the only
 //! caller that can confirm a plan; the MCP server links this crate but only reads and plans.
@@ -13,6 +13,7 @@ pub mod gpt;
 pub mod guard;
 pub mod logging;
 pub mod plan;
+pub mod profile;
 pub mod runner;
 pub mod settings;
 pub mod sim;

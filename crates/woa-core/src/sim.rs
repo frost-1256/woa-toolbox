@@ -368,11 +368,13 @@ impl State {
                     )
                 }
             }
-            "volumes.ps1" => Ok(json!({ "gadget_disks": 1, "offline_gadget_disks": 0, "offline_gadget_disk": null, "esp_without_letter": 0, "volumes": [
-                { "letter": "R", "label": "Windows", "file_system": "NTFS", "size": 68_719_476_736_u64, "gadget": true, "windows": true, "esp": false },
-                { "letter": "Y", "label": "ESP", "file_system": "FAT32", "size": 1_073_741_824_u64, "gadget": true, "windows": false, "esp": true },
-                { "letter": "D", "label": "Data", "file_system": "NTFS", "size": 1_000_204_886_016_u64, "gadget": false, "windows": false, "esp": false },
-            ]})),
+            "volumes.ps1" => Ok(
+                json!({ "gadget_disks": 1, "offline_gadget_disks": 0, "offline_gadget_disk": null, "esp_without_letter": 0, "volumes": [
+                    { "letter": "R", "label": "Windows", "file_system": "NTFS", "size": 68_719_476_736_u64, "gadget": true, "windows": true, "esp": false },
+                    { "letter": "Y", "label": "ESP", "file_system": "FAT32", "size": 1_073_741_824_u64, "gadget": true, "windows": false, "esp": true },
+                    { "letter": "D", "label": "Data", "file_system": "NTFS", "size": 1_000_204_886_016_u64, "gadget": false, "windows": false, "esp": false },
+                ]}),
+            ),
             "elevate.ps1" => Ok(json!(true)),
             other => Err(format!("unknown script {other}")),
         };

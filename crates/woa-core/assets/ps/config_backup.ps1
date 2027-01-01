@@ -18,8 +18,9 @@ try {
     }
     $targets = @($P.keys)
     $net = 'Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
+    $wlanPattern = if ($P.wlan_pattern) { [string]$P.wlan_pattern } else { 'Qualcomm|WCN6750|FastConnect' }
     foreach ($n in @(Get-Names "$cs\$net")) {
-        if ($n -match '^\d{4}$' -and ((Get-Text "$cs\$net\$n" 'DriverDesc') -match 'Qualcomm|WCN6750|FastConnect' -or (Get-Text "$cs\$net\$n" 'fwVersion'))) {
+        if ($n -match '^\d{4}$' -and ((Get-Text "$cs\$net\$n" 'DriverDesc') -match $wlanPattern -or (Get-Text "$cs\$net\$n" 'fwVersion'))) {
             $targets += [pscustomobject]@{ file = 'wlan_net_class.reg'; path = "$net\$n" }
             break
         }

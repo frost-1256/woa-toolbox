@@ -33,6 +33,42 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  winui:
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-pc-windows-msvc
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Build woa-bridge (x64 & ARM64)
+        run: |
+          cargo build -p woa-bridge --release --locked
+          cargo build -p woa-bridge --release --locked --target aarch64-pc-windows-msvc
+      - name: Test WinUI Core & Bridge
+        run: dotnet test winui\WoaToolbox.Core.Tests\WoaToolbox.Core.Tests.csproj
+      - name: Build WinUI 3 (x64 & ARM64)
+        run: |
+          dotnet build winui\WoaToolbox.WinUI\WoaToolbox.WinUI.csproj -c Release -r win-x64
+          dotnet build winui\WoaToolbox.WinUI\WoaToolbox.WinUI.csproj -c Release -r win-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: woa-toolbox-winui-x64
+          if-no-files-found: error
+          path: winui/WoaToolbox.WinUI/bin/Release/net10.0-windows10.0.22621.0/win-x64/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: woa-toolbox-winui-arm64
+          if-no-files-found: error
+          path: winui/WoaToolbox.WinUI/bin/Release/net10.0-windows10.0.22621.0/win-arm64/
+
   release:
     needs: check
     strategy:
@@ -59,5 +95,6 @@ jobs:
           name: ${{ matrix.name }}
           if-no-files-found: error
           path: |
+            target/release/woa-toolbox-bridge${{ matrix.suffix }}
             target/release/woa-toolbox-gui${{ matrix.suffix }}
             target/release/woa-toolbox-mcp${{ matrix.suffix }}
