@@ -10,7 +10,10 @@
   "cautions": [
     "12GB RAM モデルは 8GB 用 UEFI メモリマップと異なる場合があります（12GB 対応 UEFI を使用してください）",
     "8GB/128GB 用 GPT バックアップは絶対に書き戻さないでください",
-    "UFS LUN 5 (sdf) への生書き込みは厳禁（EDL 文鎮化）",
+    "UFS LUN 5 (sdf) への生書き込みは厳禁（EDL 文鎮化）。v38+ UEFI (UfsGuardDxe) + EpiUfsGuard + DisableDeleteNotify=1 の 3 層保護を推奨",
+    "26H2 (26300.10253) では HalExtQCWdogTimer7325.inf を必ず除外すること（OSExtensionDatabase\\VEN_QCOM&DEV_100B があると起動前に BugCheck 0x124 / 0x11 SEA が発生）",
+    "26H2 の初回セットアップ（specialize）で QcTrEE.inf が Parameters を上書きするため、初回起動後に FSListener=0 / QseeLogBuffer=0 / RegisterShmBridge=1 と 3 GUID を必ず再確認・修復すること",
+    "26H2 の Wi-Fi には Nothing Phone (1) 純正署名の wpss.mbn / bdwlan.elf / regdb.bin と fwVersion=00228 を使用すること（旧 00816 へ上書きしないこと）",
     "実機操作前に必ず GPT と persist / modemst1 / modemst2 / fsg をバックアップしてください"
   ],
   "hardware": {
@@ -44,6 +47,10 @@
     "toxic_bcd": ["isolatedcontext", "flightsigning", "allowedinmemorysettings"],
     "numproc_pass_note": "制限なし（8 コア）。IRM 修正済みの UEFI が前提です",
     "numproc_warn_note": "0x101 は UEFI の IRM 修正で解決済みで、制限は古い UEFI でだけ必要です",
+    "check_wdog_guard": true,
+    "check_ufs_guard": true,
+    "check_power_safety": true,
+    "check_sensor_rpc": true,
     "disabled_devices": [
       {
         "id": "QCOM0A1B",
@@ -51,8 +58,10 @@
         "name": "ADSP",
         "default_instance": "2&daba3ff&0",
         "allow_online_ok": true,
+        "online_pnp_pattern": "ACPI\\QCOM0A1B\\*",
         "online_ok_note": "有効（ConfigFlags=0、動作中 — DSDT v35+ / spacewar_adsp.mbn）",
-        "offline_opt_in_note": "DSDT v35+ と spacewar_adsp.mbn がある環境なら正常です；古い DSDT では無効化が必要です"
+        "offline_opt_in_note": "DSDT v35+ と spacewar_adsp.mbn がある環境なら正常です；古い DSDT では無効化が必要です",
+        "disabled_note": "無効（ConfigFlags=1）。DSDT v35+ でバッテリー・音声・センサーを使う場合は有効化できます"
       },
       {
         "id": "QCOM0A1C",
@@ -70,7 +79,12 @@
         "id": "QCOM0AB0",
         "short_id": "QCOM0AB0",
         "name": "CDSP",
-        "default_instance": "2&daba3ff&0"
+        "default_instance": "2&daba3ff&0",
+        "allow_online_ok": true,
+        "online_pnp_pattern": "ACPI\\QCOM0AB0\\*",
+        "online_ok_note": "有効（ConfigFlags=0、動作中 — spacewar_cdsp.mbn / EpiCdsp + EpiNpu）",
+        "offline_opt_in_note": "spacewar_cdsp.mbn と EpiCdsp / EpiNpu がある環境なら正常です；未導入時は無効化が必要です",
+        "disabled_note": "無効（ConfigFlags=1）。spacewar_cdsp.mbn と EpiCdsp / EpiNpu を使う場合は有効化できます"
       },
       {
         "id": "VEN_QCOM&DEV_0A36&SUBSYS_IDP07325&REV_0118",
@@ -134,7 +148,8 @@
     "wlan": {
       "driver_match_regex": "Qualcomm|WCN6750|FastConnect",
       "driver_label": "WCN6750",
-      "expected_fw_version": "00816"
+      "expected_fw_version": "00228",
+      "accepted_fw_versions": ["00228", "00816"]
     },
     "pnp": [
       {
@@ -166,6 +181,124 @@
         "key": "wifi",
         "title": "Wi-Fi (WCN6750)",
         "pattern": "WPSS\\VEN_QCOM&DEV_0A28*"
+      },
+      {
+        "key": "oss_audio",
+        "title": "オーディオ (EpiAudio)",
+        "pattern": "ROOT\\EPIAUDIO*",
+        "service": "EpiAudio",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_glyph",
+        "title": "Glyph LED (EpiGlyph)",
+        "service": "EpiGlyph",
+        "name_pattern": "*EpiGlyph*",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_sensor_rpc",
+        "title": "センサー RPC (EpiSensorRpc)",
+        "service": "EpiSensorRpc",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_sensors",
+        "title": "センサー (EpiSensors)",
+        "pattern": "ROOT\\SENSOR\\*",
+        "name_pattern": "*EpiSensors*",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_haptics",
+        "title": "ハプティクス (EpiHaptics)",
+        "service": "EpiHaptics",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_pmic_glink",
+        "title": "PMIC GLINK (EpiPmicGlink)",
+        "pattern": "ACPI\\QCOM0A8E*",
+        "service": "EpiPmicGlink",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_port",
+        "title": "USB-C / 充電 (EpiPort)",
+        "service": "EpiPort",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_flash",
+        "title": "フラッシュ LED (EpiFlash)",
+        "service": "EpiFlash",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_cam_avs",
+        "title": "カメラ (EpiCamAvs)",
+        "service": "EpiCamAvs",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_venus",
+        "title": "動画 VPU (EpiVenus)",
+        "service": "EpiVenus",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_cdsp",
+        "title": "CDSP (EpiCdsp)",
+        "service": "EpiCdsp",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_npu",
+        "title": "NPU (EpiNpu)",
+        "service": "EpiNpu",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_gnss",
+        "title": "GNSS (EpiGnss)",
+        "pattern": "ACPI\\QCOM0A6C*",
+        "service": "EpiGnss",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_nfc",
+        "title": "NFC (EpiNfc)",
+        "pattern": "ACPI\\NXP1001*",
+        "service": "EpiNfc",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_ipa",
+        "title": "モデム IPA (EpiIpa)",
+        "service": "EpiIpa",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
+      },
+      {
+        "key": "oss_mbb",
+        "title": "モデム MBB (EpiMbb)",
+        "service": "EpiMbb",
+        "missing_is_warn": true,
+        "missing_hint": "未導入（任意 OSS ドライバー）"
       }
     ],
     "adsp_pnp_pattern": "ACPI\\QCOM0A1B\\*",

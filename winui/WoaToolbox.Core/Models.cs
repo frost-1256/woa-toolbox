@@ -33,7 +33,11 @@ public sealed record UefiProfileDto(
     [property: JsonPropertyName("image_prefix")] string ImagePrefix,
     [property: JsonPropertyName("required_fix_commit")] string? RequiredFixCommit,
     [property: JsonPropertyName("required_fix_tag")] string? RequiredFixTag,
-    [property: JsonPropertyName("required_fix_label")] string? RequiredFixLabel
+    [property: JsonPropertyName("required_fix_label")] string? RequiredFixLabel,
+    [property: JsonPropertyName("fallback_artifacts")] List<string>? FallbackArtifacts = null,
+    [property: JsonPropertyName("recommended_commit")] string? RecommendedCommit = null,
+    [property: JsonPropertyName("recommended_tag")] string? RecommendedTag = null,
+    [property: JsonPropertyName("recommended_label")] string? RecommendedLabel = null
 );
 
 public sealed record GpuProfileDto(
@@ -272,7 +276,9 @@ public sealed record UefiBuildDto(
     [property: JsonPropertyName("size")] ulong Size,
     [property: JsonPropertyName("irm_fix")] bool? IrmFix,
     [property: JsonPropertyName("is_main")] bool IsMain,
-    [property: JsonPropertyName("image_name")] string ImageName
+    [property: JsonPropertyName("image_name")] string ImageName,
+    [property: JsonPropertyName("recommended_fix")] bool? RecommendedFix = null,
+    [property: JsonPropertyName("artifact_name")] string? ArtifactName = null
 );
 
 public sealed record UefiBuildsDto(

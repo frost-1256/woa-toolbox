@@ -130,7 +130,7 @@ fn doctor_and_repair_plan() {
     let b = bench(SimPhone::woa().with_typical_problems());
     let offline = json!({ "mode": "offline", "win_drive": "R:", "esp_drive": "Y:" });
     let report = b.tool("run_doctor", offline.clone()).unwrap();
-    assert_eq!(report["checks"].as_array().unwrap().len(), 31);
+    assert_eq!(report["checks"].as_array().unwrap().len(), 54);
     assert!(report["summary"]["fail"].as_u64().unwrap() >= 5);
 
     let plan = b.tool("plan_repair", offline.clone()).unwrap();
@@ -153,15 +153,18 @@ fn doctor_and_repair_plan() {
 
     let online = bench(SimPhone::woa().online());
     let online_report = online.tool("run_doctor", json!({ "mode": "local" })).unwrap();
-    assert_eq!(online_report["checks"].as_array().unwrap().len(), 31);
+    assert_eq!(online_report["checks"].as_array().unwrap().len(), 54);
     assert_eq!((&online_report["summary"]["fail"], &online_report["summary"]["warn"]), (&json!(0), &json!(0)));
     let status = |id: &str| {
         online_report["checks"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["status"].clone()
     };
     assert_eq!(status("disable_QCOM0A1B"), "PASS");
+    assert_eq!(status("disable_QCOM0AB0"), "PASS");
     assert_eq!(status("tscp"), "SKIP");
     assert_eq!(status("qup_oss"), "PASS");
     assert_eq!(status("fingerprint"), "PASS");
+    assert_eq!(status("oss_audio"), "PASS");
+    assert_eq!(status("oss_npu"), "PASS");
 }
 
 #[test]

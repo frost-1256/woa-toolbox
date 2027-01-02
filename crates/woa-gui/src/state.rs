@@ -790,8 +790,13 @@ impl App {
             let get = || {
                 core.log.info(format!("ダウンロード: {} #{}", woa_core::uefi::REPOSITORY, build.run_number));
                 let image = GitHub::new(core.http.as_ref(), token).download(&build)?;
-                let tags =
-                    if build.irm_fix == Some(true) { vec![woa_core::uefi::IRM_TAG.to_owned()] } else { Vec::new() };
+                let mut tags = Vec::new();
+                if build.irm_fix == Some(true) {
+                    tags.push(woa_core::uefi::IRM_TAG.to_owned());
+                }
+                if build.recommended_fix == Some(true) {
+                    tags.push(woa_core::uefi::V38_TAG.to_owned());
+                }
                 let source = format!("{} #{} ({})", woa_core::uefi::REPOSITORY, build.run_number, build.branch);
                 core.library().add(&build.image_name(), &image, tags, Some(source))
             };

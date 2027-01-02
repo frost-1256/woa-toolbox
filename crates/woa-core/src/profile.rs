@@ -184,6 +184,18 @@ pub struct DoctorProfile {
     /// Report unexpected Device Manager errors (excluding intentional CM_PROB_DISABLED) on online targets.
     #[serde(default = "default_true")]
     pub check_pnp_errors: bool,
+    /// Guard against `Control\OSExtensionDatabase\VEN_QCOM&DEV_100B` (HalExtQCWdogTimer pre-display 0x124/0x11 SEA).
+    #[serde(default)]
+    pub check_wdog_guard: bool,
+    /// Check UFS 3-layer host-side guards (`EpiUfsGuard` DiskDrive LowerFilter and `DisableDeleteNotify=1`).
+    #[serde(default)]
+    pub check_ufs_guard: bool,
+    /// Check BitLocker auto-encryption prevention (`PreventDeviceEncryption=1`), `HibernateEnabled=0`, and `HiberbootEnabled=0`.
+    #[serde(default)]
+    pub check_power_safety: bool,
+    /// Check `Services\EpiSensorRpc\Parameters\AutoAttach=1` when `EpiSensorRpc` is installed.
+    #[serde(default)]
+    pub check_sensor_rpc: bool,
     pub disabled_devices: Vec<DisabledDeviceRule>,
     pub services: Vec<ServiceRuleConfig>,
     pub qctree: Option<QcTreeProfile>,
@@ -210,9 +222,13 @@ pub struct DisabledDeviceRule {
     #[serde(default)]
     pub allow_online_ok: bool,
     #[serde(default)]
+    pub online_pnp_pattern: Option<String>,
+    #[serde(default)]
     pub online_ok_note: Option<String>,
     #[serde(default)]
     pub offline_opt_in_note: Option<String>,
+    #[serde(default)]
+    pub disabled_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,15 +261,56 @@ pub struct SubsystemRule {
 pub struct WlanProfile {
     pub driver_match_regex: String,
     pub driver_label: String,
+    /// Preferred `fwVersion` written by repair when the current value is missing or invalid.
     #[serde(default)]
     pub expected_fw_version: Option<String>,
+    /// All accepted `fwVersion` values that pass diagnosis without triggering repair (e.g. `["00228", "00816"]`).
+    #[serde(default)]
+    pub accepted_fw_versions: Vec<String>,
+}
+
+impl WlanProfile {
+    /// Returns every accepted `fwVersion` (`expected_fw_version` first, deduplicated).
+    pub fn accepted_versions(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(v) = self.expected_fw_version.as_deref().filter(|s| !s.is_empty()) {
+            out.push(v);
+        }
+        for v in &self.accepted_fw_versions {
+            if !v.is_empty() && !out.contains(&v.as_str()) {
+                out.push(v.as_str());
+            }
+        }
+        out
+    }
+
+    /// Preferred `fwVersion` used when repairing an invalid or missing value.
+    pub fn preferred_fw_version(&self) -> Option<&str> {
+        self.expected_fw_version
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.accepted_fw_versions.iter().map(String::as_str).find(|s| !s.is_empty()))
+    }
+
+    /// Returns `true` when `fw` matches any accepted firmware version.
+    pub fn is_accepted_fw(&self, fw: Option<&str>) -> bool {
+        let Some(fw) = fw else {
+            return false;
+        };
+        self.accepted_versions().contains(&fw)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PnpRule {
     pub key: String,
     pub title: String,
+    #[serde(default)]
     pub pattern: String,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub name_pattern: Option<String>,
     #[serde(default)]
     pub gpu_expected_major: Option<String>,
     #[serde(default)]
@@ -310,10 +367,20 @@ pub struct UefiProfile {
     pub main_branch: String,
     pub workflow: String,
     pub artifact: String,
+    /// Fallback artifact names tried in order when `artifact` is absent for an older workflow run.
+    #[serde(default)]
+    pub fallback_artifacts: Vec<String>,
     pub image_prefix: String,
     pub required_fix_commit: Option<String>,
     pub required_fix_tag: Option<String>,
     pub required_fix_label: Option<String>,
+    /// Optional newer recommended baseline commit (e.g. v38 26H2 KEP + UfsGuardDxe).
+    #[serde(default)]
+    pub recommended_commit: Option<String>,
+    #[serde(default)]
+    pub recommended_tag: Option<String>,
+    #[serde(default)]
+    pub recommended_label: Option<String>,
 }
 
 impl Default for UefiProfile {
@@ -324,10 +391,14 @@ impl Default for UefiProfile {
             main_branch: String::new(),
             workflow: String::new(),
             artifact: String::new(),
+            fallback_artifacts: Vec::new(),
             image_prefix: String::new(),
             required_fix_commit: None,
             required_fix_tag: None,
             required_fix_label: None,
+            recommended_commit: None,
+            recommended_tag: None,
+            recommended_label: None,
         }
     }
 }
@@ -335,6 +406,22 @@ impl Default for UefiProfile {
 impl UefiProfile {
     pub fn has_github(&self) -> bool {
         !self.repository.trim().is_empty() && !self.workflow.trim().is_empty() && !self.artifact.trim().is_empty()
+    }
+
+    /// Primary artifact name followed by any unique fallback names.
+    pub fn artifact_candidates(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        let primary = self.artifact.trim();
+        if !primary.is_empty() {
+            out.push(primary);
+        }
+        for name in &self.fallback_artifacts {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        out
     }
 }
 
@@ -562,8 +649,10 @@ pub fn generate_from_snapshot(
             name: short_id,
             default_instance: d.instance.clone(),
             allow_online_ok: false,
+            online_pnp_pattern: None,
             online_ok_note: None,
             offline_opt_in_note: None,
+            disabled_note: None,
         });
     }
     // Also honor disabled devices already reported in `snapshot.devices` (e.g. demo or legacy snapshots).
@@ -577,8 +666,10 @@ pub fn generate_from_snapshot(
                 name: short_id,
                 default_instance: d.instances[0].id.clone(),
                 allow_online_ok: false,
+                online_pnp_pattern: None,
                 online_ok_note: None,
                 offline_opt_in_note: None,
+                disabled_note: None,
             });
         }
     }
@@ -621,6 +712,7 @@ pub fn generate_from_snapshot(
             driver_match_regex: "Qualcomm|FastConnect|WCN".into(),
             driver_label: label,
             expected_fw_version: expected_fw,
+            accepted_fw_versions: Vec::new(),
         }
     });
 
@@ -638,6 +730,8 @@ pub fn generate_from_snapshot(
             key: "epinephrine".into(),
             title: "Akatsuki Epinephrine".into(),
             pattern: "ACPI\\*AKAT*".into(),
+            service: None,
+            name_pattern: None,
             gpu_expected_major: Some("20.".into()),
             skip_if_ok_key: None,
             skip_hint: None,
@@ -713,6 +807,10 @@ pub fn generate_from_snapshot(
             require_sleep_study_disabled: snapshot.sleep_study_disabled == Some(1),
             check_generic_classes: true,
             check_pnp_errors: true,
+            check_wdog_guard: false,
+            check_ufs_guard: false,
+            check_power_safety: false,
+            check_sensor_rpc: false,
             disabled_devices,
             services,
             qctree,
@@ -732,10 +830,14 @@ pub fn generate_from_snapshot(
             main_branch: "main".into(),
             workflow: String::new(),
             artifact: String::new(),
+            fallback_artifacts: Vec::new(),
             image_prefix: format!("Mu-{id}"),
             required_fix_commit: None,
             required_fix_tag: None,
             required_fix_label: None,
+            recommended_commit: None,
+            recommended_tag: None,
+            recommended_label: None,
         },
     };
     profile.validate()?;

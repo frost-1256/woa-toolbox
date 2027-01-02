@@ -1,8 +1,9 @@
 //! Health checks for Windows on spacewar, and the repair of everything that has a known fix.
 //!
 //! PowerShell only collects facts ([`Snapshot`]). Judging them and building repairs happens here, without
-//! any I/O, so every rule is covered by tests. The checks cover `spacewar-doctor.ps1` plus the 2026-12-29
-//! OSS stack (DSDT v35+/v36 ADSP, SPI FT3680 touch, `spacewar-qup`, and `spacewar-fingerprint`).
+//! any I/O, so every rule is covered by tests. The checks cover `spacewar-doctor.ps1` and the 2027-01-02
+//! Windows 11 22H2 / 26H2 + v38 RELEASE UEFI + UFS 3-layer guard + full OSS driver baseline (ADSP/CDSP,
+//! HalExtQCWdogTimer guard, SPI FT3680 touch, `spacewar-qup`, `spacewar-fingerprint`, and all 16 OSS drivers).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -35,9 +36,10 @@ const PILC: &str = "QCOM06E0";
 const WPSS: &str = "QCOM0AE2";
 const SSDD: &str = "QCOM0A20";
 
-const WLAN_FW: &str = "00816";
+const WLAN_FW: &str = "00228";
 const NET_CLASS: &str = "Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
 const QCTREE_PARAMS: &str = "Services\\QcTrEE\\Parameters";
+const WDOG_EXT_PATH: &str = "Control\\OSExtensionDatabase\\VEN_QCOM&DEV_100B";
 
 /// Check key, label, instance id pattern (used by test fixtures).
 const PNP: [(&str, &str, &str); 5] = [
@@ -46,6 +48,26 @@ const PNP: [(&str, &str, &str); 5] = [
     ("tscp", "タッチ電源 (TSCP)", "ACPI\\QCOM0AF0\\0"),
     ("bluetooth", "Bluetooth UART", "ACPI\\QCOM0A6B\\*"),
     ("wifi", "Wi-Fi (WCN6750)", "WPSS\\VEN_QCOM&DEV_0A28*"),
+];
+
+/// Optional independent OSS drivers matching `spacewar-doctor.ps1` (used by test fixtures).
+const OSS_PNP: [(&str, &str, &str); 16] = [
+    ("oss_audio", "オーディオ (EpiAudio)", "ROOT\\EPIAUDIO\\0000"),
+    ("oss_glyph", "Glyph LED (EpiGlyph)", "ROOT\\EPIGLYPH\\0000"),
+    ("oss_sensor_rpc", "センサー RPC (EpiSensorRpc)", "ROOT\\EPISENSORRPC\\0000"),
+    ("oss_sensors", "センサー (EpiSensors)", "ROOT\\SENSOR\\0000"),
+    ("oss_haptics", "ハプティクス (EpiHaptics)", "ROOT\\EPIHAPTICS\\0000"),
+    ("oss_pmic_glink", "PMIC GLINK (EpiPmicGlink)", "ACPI\\QCOM0A8E\\0"),
+    ("oss_port", "USB-C / 充電 (EpiPort)", "ROOT\\EPIPORT\\0000"),
+    ("oss_flash", "フラッシュ LED (EpiFlash)", "ROOT\\EPIFLASH\\0000"),
+    ("oss_cam_avs", "カメラ (EpiCamAvs)", "ROOT\\EPICAMAVS\\0000"),
+    ("oss_venus", "動画 VPU (EpiVenus)", "ACPI\\QCOM0A75\\0"),
+    ("oss_cdsp", "CDSP (EpiCdsp)", "ACPI\\QCOM0AB0\\2&daba3ff&0"),
+    ("oss_npu", "NPU (EpiNpu)", "ROOT\\EPINPU\\0000"),
+    ("oss_gnss", "GNSS (EpiGnss)", "ACPI\\QCOM0A6C\\0"),
+    ("oss_nfc", "NFC (EpiNfc)", "ACPI\\NXP1001\\0"),
+    ("oss_ipa", "モデム IPA (EpiIpa)", "ROOT\\EPIIPA\\0000"),
+    ("oss_mbb", "モデム MBB (EpiMbb)", "ROOT\\EPIMBB\\0000"),
 ];
 
 // ---------------------------------------------------------------------------------------------- facts
@@ -69,6 +91,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub devices: Vec<DeviceFacts>,
     #[serde(default)]
+    pub wdog_ext_present: bool,
+    #[serde(default)]
     pub services: BTreeMap<String, Option<u32>>,
     #[serde(default)]
     pub qctree: QcTreeFacts,
@@ -78,6 +102,20 @@ pub struct Snapshot {
     pub wlan: Vec<WlanFacts>,
     #[serde(default)]
     pub sleep_study_disabled: Option<u32>,
+    #[serde(default)]
+    pub prevent_device_encryption: Option<u32>,
+    #[serde(default)]
+    pub hibernate_enabled: Option<u32>,
+    #[serde(default)]
+    pub hiberboot_enabled: Option<u32>,
+    #[serde(default)]
+    pub disable_delete_notify: Option<u32>,
+    #[serde(default)]
+    pub disk_lower_filters: Vec<String>,
+    #[serde(default)]
+    pub epi_sensor_rpc_exists: bool,
+    #[serde(default)]
+    pub epi_sensor_rpc_auto_attach: Option<u32>,
     #[serde(default)]
     pub setup: SetupFacts,
     #[serde(default)]
@@ -125,6 +163,8 @@ pub struct QcTreeFacts {
     pub fs_listener: Option<u32>,
     #[serde(default)]
     pub qsee_log_buffer: Option<u32>,
+    #[serde(default)]
+    pub register_shm_bridge: Option<u32>,
     #[serde(default)]
     pub secure_services: Vec<SecureService>,
 }
@@ -203,6 +243,9 @@ pub struct OnlineFacts {
     pub pnp: Vec<PnpFacts>,
     #[serde(default)]
     pub adsp: Option<AdspPnpFacts>,
+    /// Live PnP status for `allow_online_ok` devices keyed by ACPI device ID (e.g. `QCOM0A1B`, `QCOM0AB0`).
+    #[serde(default)]
+    pub opt_in_pnp: BTreeMap<String, AdspPnpFacts>,
     #[serde(default)]
     pub qup: Vec<QupFacts>,
     #[serde(default)]
@@ -327,8 +370,30 @@ pub(crate) fn collect_params_for(profile: &DeviceProfile) -> serde_json::Value {
     let services: Vec<&str> = profile.doctor.services.iter().map(|s| s.name.as_str()).collect();
     let subsystems: Vec<serde_json::Value> =
         profile.doctor.subsystems.iter().map(|s| json!({ "id": s.device_id, "subkeys": s.subkeys })).collect();
-    let pnp: Vec<serde_json::Value> =
-        profile.doctor.pnp.iter().map(|p| json!({ "key": p.key, "match": p.pattern })).collect();
+    let pnp: Vec<serde_json::Value> = profile
+        .doctor
+        .pnp
+        .iter()
+        .map(|p| {
+            json!({
+                "key": p.key,
+                "match": if p.pattern.is_empty() { serde_json::Value::Null } else { json!(p.pattern) },
+                "service": p.service,
+                "name_match": p.name_pattern,
+            })
+        })
+        .collect();
+    let opt_in_devices: Vec<serde_json::Value> = profile
+        .doctor
+        .disabled_devices
+        .iter()
+        .filter(|d| d.allow_online_ok)
+        .map(|d| {
+            let pattern =
+                d.online_pnp_pattern.clone().unwrap_or_else(|| format!("ACPI\\{}\\*", d.id));
+            json!({ "id": d.id, "match": pattern })
+        })
+        .collect();
     let wlan_pattern =
         profile.doctor.wlan.as_ref().map(|w| w.driver_match_regex.as_str()).unwrap_or("Qualcomm|FastConnect");
     let fingerprint = profile.doctor.fingerprint.as_ref().map(|fp| {
@@ -342,6 +407,7 @@ pub(crate) fn collect_params_for(profile: &DeviceProfile) -> serde_json::Value {
         "hw_pattern": profile.acpi_match_regex(),
         "wlan_pattern": wlan_pattern,
         "devices": devices,
+        "opt_in_devices": opt_in_devices,
         "services": services,
         "subsystems": subsystems,
         "pnp": pnp,
@@ -473,6 +539,10 @@ pub enum SystemOp {
         name: String,
         value: String,
     },
+    /// Deletes a registry subkey tree below the SYSTEM hive (e.g. toxic `OSExtensionDatabase\VEN_QCOM&DEV_100B`).
+    DeleteKey {
+        path: String,
+    },
     /// Loads a saved `.reg` file whose keys were checked and mapped to the target.
     Import {
         file: String,
@@ -512,6 +582,7 @@ impl SystemOp {
                 format!("SYSTEM\\{path}  {name} = dword:{value:08x}{note}")
             }
             Self::String { path, name, value } => format!("SYSTEM\\{path}  {name} = \"{value}\""),
+            Self::DeleteKey { path } => format!("SYSTEM\\{path} を削除"),
             Self::Import { file, text } => {
                 let keys = text.lines().filter(|l| l.starts_with('[')).count();
                 format!("reg import {file}（{keys} キー）")
@@ -735,7 +806,7 @@ impl Builder<'_> {
             let facts = self.facts.devices.iter().find(|d| d.id.eq_ignore_ascii_case(&rule.id));
             let instances = facts.filter(|d| d.present).map_or(&[][..], |d| &d.instances);
             if rule.allow_online_ok {
-                self.adsp(&check, title, &base, rule, instances);
+                self.opt_in_device(&check, title, &base, rule, instances);
                 continue;
             }
             if instances.is_empty() {
@@ -774,17 +845,42 @@ impl Builder<'_> {
             self.add(&check, Group::Devices, title, Status::Fail, format!("有効のままです: {}", list.join(", ")));
             self.repair("ConfigFlags の bit 0 を立てて無効にする", ops);
         }
+        if self.profile.doctor.check_wdog_guard {
+            self.wdog_ext_guard();
+        }
     }
 
-    fn adsp(&mut self, check: &str, title: String, base: &str, rule: &DisabledDeviceRule, instances: &[InstanceFacts]) {
+    fn wdog_ext_guard(&mut self) {
+        let (id, title) = ("wdog_ext_guard", "HalExtQCWdogTimer 保護");
+        if !self.facts.wdog_ext_present {
+            self.add(id, Group::Devices, title, Status::Pass, "OSExtensionDatabase\\VEN_QCOM&DEV_100B なし");
+            return;
+        }
+        let op = SystemOp::DeleteKey { path: self.cs(WDOG_EXT_PATH) };
+        self.add(
+            id,
+            Group::Devices,
+            title,
+            Status::Fail,
+            "OSExtensionDatabase\\VEN_QCOM&DEV_100B が存在します（起動前に APSS_WDOG_CTL で BugCheck 0x124 / 0x11 SEA の原因）",
+        );
+        self.repair("VEN_QCOM&DEV_100B キーを削除する", vec![op]);
+    }
+
+    fn opt_in_device(
+        &mut self,
+        check: &str,
+        title: String,
+        base: &str,
+        rule: &DisabledDeviceRule,
+        instances: &[InstanceFacts],
+    ) {
         if instances.is_empty() {
-            self.add(
-                check,
-                Group::Devices,
-                title,
-                Status::Warn,
-                "デバイスのキーがまだありません。DSDT v35+ と spacewar_adsp.mbn がある環境では不要です；古い DSDT では初回起動の前に無効化してください",
-            );
+            let detail = match rule.offline_opt_in_note.as_deref() {
+                Some(note) => format!("デバイスのキーがまだありません。{note}"),
+                None => "デバイスのキーがまだありません。環境によっては初回起動の前に無効化してください".to_owned(),
+            };
+            self.add(check, Group::Devices, title, Status::Warn, detail);
             if self.facts.offline {
                 let op = SystemOp::Dword {
                     path: self.cs(&format!("{base}\\{}", rule.default_instance)),
@@ -792,20 +888,18 @@ impl Builder<'_> {
                     value: 1,
                     create: true,
                 };
-                self.repair("ConfigFlags=1 を先に作っておく（古い DSDT 用）", vec![op]);
+                self.repair("ConfigFlags=1 を先に作っておく（無効化が必要な構成向け）", vec![op]);
                 self.optional_repair();
             }
             return;
         }
         let bad: Vec<_> = instances.iter().filter(|i| i.config_flags.unwrap_or(0) & 1 == 0).collect();
         if bad.is_empty() {
-            self.add(
-                check,
-                Group::Devices,
-                title,
-                Status::Pass,
-                "無効（ConfigFlags=1）。DSDT v35+ でバッテリー・音声・センサーを使う場合は有効化できます",
-            );
+            let note = rule
+                .disabled_note
+                .as_deref()
+                .unwrap_or("無効（ConfigFlags=1）。対応 DSDT・ファームウェア導入時は有効化できます");
+            self.add(check, Group::Devices, title, Status::Pass, note);
             return;
         }
         let ops = bad
@@ -816,24 +910,30 @@ impl Builder<'_> {
             })
             .collect();
         if let Some(online) = &self.facts.online {
-            if online.adsp.as_ref().is_some_and(|a| a.status.as_deref() == Some("OK")) {
+            let live = online
+                .opt_in_pnp
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&rule.id))
+                .map(|(_, v)| v)
+                .or_else(|| rule.id.eq_ignore_ascii_case("QCOM0A1B").then_some(online.adsp.as_ref()).flatten());
+            if live.is_some_and(|a| a.status.as_deref() == Some("OK")) {
                 let note = rule.online_ok_note.as_deref().unwrap_or("有効（ConfigFlags=0、動作中）");
                 self.add(check, Group::Devices, title, Status::Pass, note);
                 return;
             }
-            let detail = match &online.adsp {
-                Some(adsp) => {
-                    let state = adsp.status.as_deref().unwrap_or("不明");
-                    match adsp.problem.as_deref().filter(|p| !p.is_empty()) {
+            let detail = match live {
+                Some(pnp) => {
+                    let state = pnp.status.as_deref().unwrap_or("不明");
+                    match pnp.problem.as_deref().filter(|p| !p.is_empty()) {
                         Some(problem) => format!(
-                            "有効（ConfigFlags=0）ですが動作していません（{state} / {problem}）。古い DSDT では無効化が必要です"
+                            "有効（ConfigFlags=0）ですが動作していません（{state} / {problem}）。未対応環境では無効化が必要です"
                         ),
                         None => format!(
-                            "有効（ConfigFlags=0）ですが動作していません（{state}）。古い DSDT では無効化が必要です"
+                            "有効（ConfigFlags=0）ですが動作していません（{state}）。未対応環境では無効化が必要です"
                         ),
                     }
                 }
-                None => "有効（ConfigFlags=0）ですが PnP デバイスが動作していません。古い DSDT では無効化が必要です"
+                None => "有効（ConfigFlags=0）ですが PnP デバイスが動作していません。未対応環境では無効化が必要です"
                     .to_owned(),
             };
             self.add(check, Group::Devices, title, Status::Warn, detail);
@@ -883,6 +983,36 @@ impl Builder<'_> {
         if self.profile.doctor.qctree.is_some() {
             self.qctree_parameters();
         }
+        if self.profile.doctor.check_sensor_rpc {
+            self.sensor_rpc_auto_attach();
+        }
+    }
+
+    fn sensor_rpc_auto_attach(&mut self) {
+        let (id, title) = ("sensor_rpc_auto_attach", "EpiSensorRpc AutoAttach");
+        if !self.facts.epi_sensor_rpc_exists {
+            self.add(id, Group::Services, title, Status::Skip, "EpiSensorRpc 未導入（任意 OSS ドライバー）");
+            return;
+        }
+        if self.facts.epi_sensor_rpc_auto_attach == Some(1) {
+            self.add(id, Group::Services, title, Status::Pass, "AutoAttach=1（ADSP センサー・画面自動回転有効）");
+            return;
+        }
+        let found = self.facts.epi_sensor_rpc_auto_attach.map_or("なし".to_owned(), |v| v.to_string());
+        let op = SystemOp::Dword {
+            path: self.cs("Services\\EpiSensorRpc\\Parameters"),
+            name: "AutoAttach".into(),
+            value: 1,
+            create: true,
+        };
+        self.add(
+            id,
+            Group::Services,
+            title,
+            Status::Warn,
+            format!("AutoAttach={found}（推奨: 1）。加速度センサー・画面自動回転の有効化に必要です"),
+        );
+        self.repair("AutoAttach を 1 にする", vec![op]);
     }
 
     fn qctree_parameters(&mut self) {
@@ -909,6 +1039,9 @@ impl Builder<'_> {
             if facts.qsee_log_buffer != Some(0) {
                 problems.push(format!("QseeLogBuffer={}", show(facts.qsee_log_buffer)));
             }
+            if facts.register_shm_bridge != Some(1) {
+                problems.push(format!("RegisterShmBridge={}", show(facts.register_shm_bridge)));
+            }
             if !missing.is_empty() {
                 problems.push(format!("有効でない SecureServices {} 件", missing.len()));
             }
@@ -918,7 +1051,7 @@ impl Builder<'_> {
         }
         if problems.is_empty() {
             let detail = format!(
-                "FSListener=0、QseeLogBuffer=0、SecureServices は検証済みの {} 件だけ",
+                "FSListener=0、QseeLogBuffer=0、RegisterShmBridge=1、SecureServices は検証済みの {} 件だけ",
                 cfg.secure_services.len()
             );
             self.add(id, Group::Services, title, Status::Pass, detail);
@@ -926,7 +1059,11 @@ impl Builder<'_> {
         }
         let base = self.cs(QCTREE_PARAMS);
         let set = |path: String, name: &str, value| SystemOp::Dword { path, name: name.into(), value, create: true };
-        let mut ops = vec![set(base.clone(), "FSListener", 0), set(base.clone(), "QseeLogBuffer", 0)];
+        let mut ops = vec![
+            set(base.clone(), "FSListener", 0),
+            set(base.clone(), "QseeLogBuffer", 0),
+            set(base.clone(), "RegisterShmBridge", 1),
+        ];
         ops.extend(missing.iter().map(|g| set(format!("{base}\\SecureServices\\{g}"), "Enabled", 1)));
         ops.extend(extra.iter().map(|s| set(format!("{base}\\SecureServices\\{}", s.guid), "Enabled", 0)));
         let no_key = !facts.exists;
@@ -981,33 +1118,41 @@ impl Builder<'_> {
         };
         let (id, title) = ("wlan_fw_version", "WLAN fwVersion");
         let (log_id, log_title) = ("wlan_debug_log", "WLAN デバッグログ");
+        let accepted = wlan_cfg.accepted_versions();
         if self.facts.wlan.is_empty() {
             let absent = format!("{} のドライバーがまだ登録されていません", wlan_cfg.driver_label);
-            if wlan_cfg.expected_fw_version.is_some() {
+            if !accepted.is_empty() {
                 self.add(id, Group::Wifi, title, Status::Warn, absent.clone());
             }
             self.add(log_id, Group::Wifi, log_title, Status::Skip, absent);
             return;
         }
         let keys = |bad: &[&WlanFacts]| bad.iter().map(|w| w.key.as_str()).collect::<Vec<_>>().join(", ");
-        if let Some(expected_fw) = wlan_cfg.expected_fw_version.as_deref() {
+        if let Some(preferred_fw) = wlan_cfg.preferred_fw_version() {
             let wrong: Vec<&WlanFacts> =
-                self.facts.wlan.iter().filter(|w| w.fw_version.as_deref() != Some(expected_fw)).collect();
+                self.facts.wlan.iter().filter(|w| !wlan_cfg.is_accepted_fw(w.fw_version.as_deref())).collect();
             if wrong.is_empty() {
-                self.add(id, Group::Wifi, title, Status::Pass, expected_fw);
+                let mut seen: Vec<&str> = Vec::new();
+                for v in self.facts.wlan.iter().filter_map(|w| w.fw_version.as_deref()) {
+                    if !seen.contains(&v) {
+                        seen.push(v);
+                    }
+                }
+                self.add(id, Group::Wifi, title, Status::Pass, seen.join(", "));
             } else {
                 let found = wrong[0].fw_version.as_deref().unwrap_or("なし");
-                let detail = format!("{}: {found}（正: {expected_fw}）", keys(&wrong));
+                let expected_label = accepted.join(" または ");
+                let detail = format!("{}: {found}（正: {expected_label}）", keys(&wrong));
                 let ops = wrong
                     .iter()
                     .map(|w| SystemOp::String {
                         path: self.cs(&format!("{NET_CLASS}\\{}", w.key)),
                         name: "fwVersion".into(),
-                        value: expected_fw.into(),
+                        value: preferred_fw.into(),
                     })
                     .collect();
                 self.add(id, Group::Wifi, title, Status::Fail, detail);
-                self.repair(&format!("fwVersion を {expected_fw} にする"), ops);
+                self.repair(&format!("fwVersion を {preferred_fw} にする"), ops);
             }
         }
         let noisy: Vec<&WlanFacts> = self.facts.wlan.iter().filter(|w| w.debug_log.unwrap_or(0) != 0).collect();
@@ -1043,9 +1188,131 @@ impl Builder<'_> {
                 self.repair("SleepStudyDisabled を 1 にする", vec![op]);
             }
         }
+        if self.profile.doctor.check_ufs_guard {
+            self.ufs_guard();
+            self.ufs_disable_delete_notify();
+        }
+        if self.profile.doctor.check_power_safety {
+            self.bitlocker_prevent_enc();
+            self.hibernate_disabled();
+            self.hiberboot_disabled();
+        }
         self.sam();
         self.sysprep();
         self.oobe();
+    }
+
+    fn ufs_guard(&mut self) {
+        let (id, title) = ("ufs_guard", "UFS 保護フィルター (EpiUfsGuard)");
+        if self.facts.disk_lower_filters.iter().any(|f| f.eq_ignore_ascii_case("EpiUfsGuard")) {
+            self.add(
+                id,
+                Group::System,
+                title,
+                Status::Pass,
+                format!("DiskDrive LowerFilters={}", self.facts.disk_lower_filters.join(", ")),
+            );
+        } else {
+            self.add(
+                id,
+                Group::System,
+                title,
+                Status::Warn,
+                "DiskDrive LowerFilters に EpiUfsGuard がありません（LUN 1-5 書き込み・UNMAP 保護のため導入を推奨）",
+            );
+        }
+    }
+
+    fn ufs_disable_delete_notify(&mut self) {
+        let (id, title) = ("ufs_disable_delete_notify", "UFS DisableDeleteNotify");
+        if self.facts.disable_delete_notify == Some(1) {
+            self.add(id, Group::System, title, Status::Pass, "1（OS からの SCSI UNMAP/TRIM を抑止）");
+            return;
+        }
+        let found = self.facts.disable_delete_notify.map_or("なし".to_owned(), |v| v.to_string());
+        let op = SystemOp::Dword {
+            path: self.cs("Control\\FileSystem"),
+            name: "DisableDeleteNotify".into(),
+            value: 1,
+            create: true,
+        };
+        self.add(
+            id,
+            Group::System,
+            title,
+            Status::Warn,
+            format!("{found}（推奨: 1）。UFS 保護のため OS からの SCSI UNMAP/TRIM 抑止を推奨します"),
+        );
+        self.repair("DisableDeleteNotify を 1 にする", vec![op]);
+    }
+
+    fn bitlocker_prevent_enc(&mut self) {
+        let (id, title) = ("bitlocker_prevent_enc", "BitLocker 自動暗号化の抑止");
+        if self.facts.prevent_device_encryption == Some(1) {
+            self.add(id, Group::System, title, Status::Pass, "PreventDeviceEncryption=1");
+            return;
+        }
+        let found = self.facts.prevent_device_encryption.map_or("なし".to_owned(), |v| v.to_string());
+        let op = SystemOp::Dword {
+            path: self.cs("Control\\BitLocker"),
+            name: "PreventDeviceEncryption".into(),
+            value: 1,
+            create: true,
+        };
+        self.add(
+            id,
+            Group::System,
+            title,
+            Status::Warn,
+            format!("PreventDeviceEncryption={found}（推奨: 1）。26H2 での自動 BitLocker 暗号化を防ぎます"),
+        );
+        self.repair("PreventDeviceEncryption を 1 にする", vec![op]);
+    }
+
+    fn hibernate_disabled(&mut self) {
+        let (id, title) = ("hibernate_disabled", "HibernateEnabled");
+        if self.facts.hibernate_enabled == Some(0) {
+            self.add(id, Group::System, title, Status::Pass, "0（低バッテリー S4 移行時の 0x124 を防止）");
+            return;
+        }
+        let found = self.facts.hibernate_enabled.map_or("なし".to_owned(), |v| v.to_string());
+        let op = SystemOp::Dword {
+            path: self.cs("Control\\Power"),
+            name: "HibernateEnabled".into(),
+            value: 0,
+            create: true,
+        };
+        self.add(
+            id,
+            Group::System,
+            title,
+            Status::Warn,
+            format!("{found}（推奨: 0）。低バッテリー S4 移行時の BugCheck 0x124 を防ぐため無効化を推奨します"),
+        );
+        self.repair("HibernateEnabled を 0 にする", vec![op]);
+    }
+
+    fn hiberboot_disabled(&mut self) {
+        let (id, title) = ("hiberboot_disabled", "HiberbootEnabled（高速スタートアップ）");
+        if self.facts.hiberboot_enabled == Some(0) {
+            self.add(id, Group::System, title, Status::Pass, "0（高速スタートアップ無効・UFS 安全終了）");
+            return;
+        }
+        let found = self.facts.hiberboot_enabled.map_or("なし".to_owned(), |v| v.to_string());
+        let op = SystemOp::Dword {
+            path: self.cs("Control\\Session Manager\\Power"),
+            name: "HiberbootEnabled".into(),
+            value: 0,
+            create: true,
+        };
+        self.add(
+            id,
+            Group::System,
+            title,
+            Status::Warn,
+            format!("{found}（推奨: 0）。UFS キャッシュ保護のため高速スタートアップ無効化を推奨します"),
+        );
+        self.repair("HiberbootEnabled を 0 にする", vec![op]);
     }
 
     fn sam(&mut self) {
@@ -1759,16 +2026,16 @@ pub fn healthy_example(offline: bool) -> serde_json::Value {
     let devices: Vec<_> = DISABLED_DEVICES
         .iter()
         .map(|(id, _, instance)| {
-            // Online models DSDT v35+/v36 with ADSP enabled; offline cannot verify live ADSP status.
-            let flags = u32::from(offline || *id != "QCOM0A1B");
+            // Online models 2027-01-02 full OSS baseline with ADSP + CDSP enabled; offline cannot verify live PnP.
+            let flags = u32::from(offline || !matches!(*id, "QCOM0A1B" | "QCOM0AB0"));
             json!({ "id": id, "present": true, "instances": [{ "id": instance, "config_flags": flags }] })
         })
         .collect();
     let subsystem = |id| json!({ "id": id, "instance": "2&daba3ff&0", "missing": [] });
-    let pnp: Vec<_> = PNP
+    let mut pnp: Vec<_> = PNP
         .iter()
         .map(|(key, title, pattern)| {
-            // Modern DSDT (v36 + SPI FT3680) has no TSCP device (ACPI\QCOM0AF0\0).
+            // Modern DSDT (v36+ + SPI FT3680) has no TSCP device (ACPI\QCOM0AF0\0).
             if *key == "tscp" {
                 json!({
                     "key": key,
@@ -1790,6 +2057,16 @@ pub fn healthy_example(offline: bool) -> serde_json::Value {
             }
         })
         .collect();
+    pnp.extend(OSS_PNP.iter().map(|(key, title, id)| {
+        json!({
+            "key": key,
+            "id": id,
+            "status": "OK",
+            "problem": "CM_PROB_NONE",
+            "name": title,
+            "version": "1.0.0.0",
+        })
+    }));
     let mut facts = json!({
         "offline": offline,
         "control_set": if offline { "ControlSet001" } else { "CurrentControlSet" },
@@ -1803,11 +2080,13 @@ pub fn healthy_example(offline: bool) -> serde_json::Value {
             "error": "",
         },
         "devices": devices,
+        "wdog_ext_present": false,
         "services": { "qci2c": 4, "cnghwassist": 4, "QcTrEE": 3 },
         "qctree": {
             "exists": true,
             "fs_listener": 0,
             "qsee_log_buffer": 0,
+            "register_shm_bridge": 1,
             "secure_services": SECURE_SERVICES
                 .iter()
                 .map(|g| json!({ "guid": g.to_ascii_lowercase(), "enabled": 1 }))
@@ -1822,6 +2101,13 @@ pub fn healthy_example(offline: bool) -> serde_json::Value {
             "debug_log": 0,
         }],
         "sleep_study_disabled": 1,
+        "prevent_device_encryption": 1,
+        "hibernate_enabled": 0,
+        "hiberboot_enabled": 0,
+        "disable_delete_notify": 1,
+        "disk_lower_filters": ["EpiUfsGuard"],
+        "epi_sensor_rpc_exists": true,
+        "epi_sensor_rpc_auto_attach": 1,
         "setup": {
             "generalization_state": 7,
             "cleanup_state": 2,
@@ -1849,6 +2135,18 @@ pub fn healthy_example(offline: bool) -> serde_json::Value {
                 "status": "OK",
                 "problem": "CM_PROB_NONE",
                 "name": "Qualcomm(R) Audio DSP Subsystem Device",
+            },
+            "opt_in_pnp": {
+                "QCOM0A1B": {
+                    "status": "OK",
+                    "problem": "CM_PROB_NONE",
+                    "name": "Qualcomm(R) Audio DSP Subsystem Device",
+                },
+                "QCOM0AB0": {
+                    "status": "OK",
+                    "problem": "CM_PROB_NONE",
+                    "name": "EpiCdsp Compute DSP Device",
+                },
             },
             "qup": [
                 { "service": "EpiI2c", "ok_count": 1, "disabled_count": 0, "fault_count": 0, "version": "1.0.0.7" },

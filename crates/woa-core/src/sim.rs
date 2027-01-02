@@ -448,14 +448,32 @@ impl State {
                 true
             }
             "force_bind" => true,
+            "delete_key" => {
+                match parts.as_slice() {
+                    [_, "Control", "OSExtensionDatabase", "VEN_QCOM&DEV_100B"] => {
+                        doctor["wdog_ext_present"] = json!(false);
+                    }
+                    _ => return false,
+                }
+                true
+            }
             "dword" | "string" => {
                 match parts.as_slice() {
                     [_, "Services", "Epinephrine"] => self.driver["service"][&name] = value,
                     [.., "Device Parameters"] => self.driver["parameters"][&name] = value,
                     [_, "Services", "QcTrEE", "Parameters"] => {
                         doctor["qctree"]["exists"] = json!(true);
-                        let key = if name == "FSListener" { "fs_listener" } else { "qsee_log_buffer" };
+                        let key = match name.as_str() {
+                            "FSListener" => "fs_listener",
+                            "QseeLogBuffer" => "qsee_log_buffer",
+                            "RegisterShmBridge" => "register_shm_bridge",
+                            _ => return false,
+                        };
                         doctor["qctree"][key] = value;
+                    }
+                    [_, "Services", "EpiSensorRpc", "Parameters"] if name == "AutoAttach" => {
+                        doctor["epi_sensor_rpc_exists"] = json!(true);
+                        doctor["epi_sensor_rpc_auto_attach"] = value;
                     }
                     [.., "SecureServices", guid] => {
                         let list = &mut doctor["qctree"]["secure_services"];
@@ -476,7 +494,17 @@ impl State {
                             d["instances"] = json!([wanted.clone()]);
                         }
                     }
-                    [_, "Control", "Power"] => doctor["sleep_study_disabled"] = value,
+                    [_, "Control", "Power"] if name == "SleepStudyDisabled" => doctor["sleep_study_disabled"] = value,
+                    [_, "Control", "Power"] if name == "HibernateEnabled" => doctor["hibernate_enabled"] = value,
+                    [_, "Control", "BitLocker"] if name == "PreventDeviceEncryption" => {
+                        doctor["prevent_device_encryption"] = value;
+                    }
+                    [_, "Control", "Session Manager", "Power"] if name == "HiberbootEnabled" => {
+                        doctor["hiberboot_enabled"] = value;
+                    }
+                    [_, "Control", "FileSystem"] if name == "DisableDeleteNotify" => {
+                        doctor["disable_delete_notify"] = value;
+                    }
                     [_, "Control", "Class", _, _] => {
                         let key = if name == "fwVersion" { "fw_version" } else { "debug_log" };
                         for w in doctor["wlan"].as_array_mut().into_iter().flatten() {
@@ -572,6 +600,9 @@ impl Http for SimHttp {
                 run(2, 82, "main", OLD, "2026-11-07"),
                 run(1, 70, "main", OLD, "2026-08-01"),
             ]})
+        } else if url.contains("/actions/artifacts?name=uefi-spacewar-RELEASE") {
+            // Simulates pre-v36 runs that only uploaded legacy `uefi-spacewar`, exercising fallback lookup.
+            json!({ "artifacts": [] })
         } else if url.contains("/actions/artifacts?") {
             json!({ "artifacts": [artifact(30, 3, false), artifact(20, 2, false), artifact(10, 1, true)] })
         } else if url.ends_with(&format!("/compare/{FIX}...{FIX}")) {

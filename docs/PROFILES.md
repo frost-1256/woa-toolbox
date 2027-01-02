@@ -71,11 +71,12 @@ WoA Toolbox は **JSON デバイスプロファイル制** で複数の Qualcomm
 ### 4. ドクター診断 (`doctor`)
 - `expected_cpus`: オンライン時の期待論理 CPU 数（`null` でチェックなし）。
 - `toxic_bcd`: ホスト PC 由来で削除すべき BCD エントリ一覧（Windows インストール時にも自動削除）。
-- `disabled_devices`: 起動障害を起こすため `ConfigFlags=1` にすべき ACPI デバイス。不要機種は `[]`。
+- `disabled_devices`: 起動障害を起こすため `ConfigFlags=1` にすべき ACPI デバイス（`allow_online_ok: true` と `online_pnp_pattern` を指定した ADSP / CDSP 等はオンライン正常動作時に Pass）。不要機種は `[]`。
+- `check_wdog_guard` / `check_ufs_guard` / `check_power_safety` / `check_sensor_rpc`: `HalExtQCWdogTimer` (`OSExtensionDatabase\VEN_QCOM&DEV_100B`) 保護、`EpiUfsGuard` LowerFilter と `DisableDeleteNotify=1`、BitLocker 自動暗号化抑止・`HibernateEnabled=0`・`HiberbootEnabled=0`、`EpiSensorRpc\Parameters\AutoAttach=1` の診断を有効化。
 - `services`: 期待するサービス `Start` 値（`absent_ok` を指定すると未導入時に Pass）。
-- `qctree` / `subsystems`: Qualcomm 固有のレジストリ構成チェック・バックアップ対象。不要機種は `null` / `[]`。
-- `wlan`: WLAN アダプタ検出正規表現と `expected_fw_version`（`null` の場合は `GlobalDebugLogOutput` のみ検証）。
-- `pnp` / `qup_services` / `fingerprint`: オンライン PnP 診断、OSS QUPv3 (`EpiI2c` 等)、Windows Hello 指紋認証チェック。
+- `qctree` / `subsystems`: Qualcomm 固有のレジストリ構成チェック（`FSListener=0` / `QseeLogBuffer=0` / `RegisterShmBridge=1` / 検証済み SecureServices）・バックアップ対象。不要機種は `null` / `[]`。
+- `wlan`: WLAN アダプタ検出正規表現、修復時に書き込む推奨 `expected_fw_version`（例: `"00228"`）、および診断で Pass とみなす `accepted_fw_versions`（例: `["00228", "00816"]`；`null`/空の場合は `GlobalDebugLogOutput` のみ検証）。
+- `pnp` / `qup_services` / `fingerprint`: オンライン PnP 診断（`pattern` に加え `service` / `name_pattern` マッチにも対応し、全 16 種 OSS ドライバーを非ブロッキングで検証）、OSS QUPv3 (`EpiI2c` 等)、Windows Hello 指紋認証チェック。
 
 ### 5. GPU / Epinephrine (`gpu`)
 - `epinephrine_supported`: **純正 `qcdxkm` 等を使う（Epinephrine 未使用）機種では必ず `false`** にしてください。`false` にすると WinUI 3 の `GPU ドライバー` タブが非表示になり、コア側でも `gpu.status` / `gpu_change` をブロックします。
@@ -84,8 +85,9 @@ WoA Toolbox は **JSON デバイスプロファイル制** で複数の Qualcomm
 
 ### 6. UEFI (`uefi`)
 - `fastboot_boot_supported`: `fastboot boot` (RAM 起動) に対応していない機種は `false`。
-- `repository` / `main_branch` / `workflow` / `artifact` / `image_prefix`: GitHub Actions からの取得設定（空にするとローカルインポート専用）。
-- `required_fix_commit` / `required_fix_tag` / `required_fix_label`: 必須修正コミットの有無判定（不要なら `null`）。
+- `repository` / `main_branch` / `workflow` / `artifact` / `fallback_artifacts` / `image_prefix`: GitHub Actions からの取得設定（`artifact` を優先し、旧ラン向けに `fallback_artifacts` を順に探索。空にするとローカルインポート専用）。
+- `required_fix_commit` / `required_fix_tag` / `required_fix_label`: 必須修正コミット（例: IRM 修正）の有無判定（不要なら `null`）。
+- `recommended_commit` / `recommended_tag` / `recommended_label`: 推奨ベースラインコミット（例: v38 RELEASE 26H2 KEP + `UfsGuardDxe`）の有無判定（不要なら `null`）。
 
 ---
 

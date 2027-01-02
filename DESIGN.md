@@ -1,6 +1,6 @@
-# WoA Toolbox 設計書 v2.1
+# WoA Toolbox 設計書 v2.2
 
-2027-01-01 時点の設計です。Flutter 版（v0.4 まで）の設計書は、タグ `archive/flutter-v1` にあります。
+2027-01-02 時点の設計です。Flutter 版（v0.4 まで）の設計書は、タグ `archive/flutter-v1` にあります。
 
 ## 1. 対象と目的
 
@@ -110,13 +110,17 @@ PowerShell は事実を集めて JSON で返すだけで、判定と修復の組
 - ESP を指定しないときは BCD を確認しません。`/store` のない `bcdedit` は、この PC の設定を読むためです。
 - SAM は `Domains\Account\Users` と `SAM\Domains\Account\Users` の両方を探します。取り出すのはアカウントごとの時刻だけです。
 
-31 項目は、`spacewar-doctor.ps1` の 22 項目に次の 9 項目を足したものです: `nointegritychecks`、起動を妨げる BCD の値、SSDD、WLAN のデバッグログ、SAM の `PwdLastSet`、Sysprep の状態、OOBE の状態、OSS QUPv3（`spacewar-qup`）、Windows Hello 指紋認証（`spacewar-fingerprint`）。
+54 項目は、Windows 11 22H2 / 26H2（`26300.10253`）と v38 RELEASE UEFI・UFS 3 層保護・フル OSS ドライバー構成に対応した診断項目です（BCD 5 項目、無効化デバイス 5 項目 + `HalExtQCWdogTimer` 保護、サービス 3 項目 + `QcTrEE` Parameters (`RegisterShmBridge=1` 含む) + `EpiSensorRpc AutoAttach`、Wi-Fi 5 項目（`fwVersion` `00228` / `00816` 両対応・修復時は `00228` 優先）、システム・UFS・電源安全・アカウント 9 項目、オンラインハードウェア 24 項目（CPU、基本 PnP 5 種、OSS QUPv3、指紋認証、任意 OSS ドライバー 16 種））。
 
-最新の OSS 構成（DSDT v35+/v36）に合わせた判定規則です。
+最新の OSS 構成（22H2 / 26H2 + v38 RELEASE UEFI）に合わせた判定規則です。
 
-- ADSP（`ACPI\QCOM0A1B`）は DSDT v35+/v36 + `spacewar_adsp.mbn` 環境で有効（`ConfigFlags=0`）のままバッテリー・音声・センサーを動かす構成が正常なため、動作中なら Pass とします。オフライン診断や未起動時は古い DSDT 向けの任意修復（初期選択オフ）として Warn にします。
+- ADSP（`ACPI\QCOM0A1B`）および CDSP（`ACPI\QCOM0AB0`）は、対応ファームウェアとドライバー（ADSP: `spacewar_adsp.mbn`、CDSP: `spacewar_cdsp.mbn` + `EpiCdsp` / `EpiNpu`）で有効（`ConfigFlags=0`）のまま動作中なら Pass とします。オフライン診断や未起動時は任意修復（初期選択オフ）として Warn にします。
+- `HalExtQCWdogTimer`（`Control\OSExtensionDatabase\VEN_QCOM&DEV_100B`）は存在すると起動前に BugCheck 0x124 / 0x11 SEA の原因になるため Fail とし、キー削除で自動修復します。
+- UFS 3 層保護として `DiskDrive` クラス `LowerFilters` の `EpiUfsGuard`（未設定時は Warn）と `DisableDeleteNotify=1`、さらに 26H2 向けの `BitLocker\PreventDeviceEncryption=1`、`HibernateEnabled=0`、`HiberbootEnabled=0`、`EpiSensorRpc\Parameters\AutoAttach=1` を診断・修復します。
+- WLAN `fwVersion` は Nothing 純正 `00228` と旧 Kodiak `00816` の両方を Pass とし、動作中の `00228` を `00816` で上書きしません。不正値・欠落時の修復は `00228` を書き込みます。
 - タッチ電源（TSCP / `ACPI\QCOM0AF0\0`）は、新 DSDT の FT3680 SPI 単体構成（`ACPI\FTSX3680\0` が動作中）では存在しないため Skip とします。
 - OSS QUPv3（`spacewar-qup`: `EpiI2c` / `EpiI2cSpb` / `EpiUart` / `EpiGpi` / `EpiSpi`）は、`EpiI2cSpb` の未使用バスが意図的に `CM_PROB_DISABLED`（Code 22）となる構成を含めて、1 インスタンス以上が動作中かつ障害がなければ Pass とします。`qci2c` 未導入も Pass です。
+- 任意 OSS ドライバー 16 種（`EpiAudio`, `EpiGlyph`, `EpiSensorRpc`, `EpiSensors`, `EpiHaptics`, `EpiPmicGlink`, `EpiPort`, `EpiFlash`, `EpiCamAvs`, `EpiVenus`, `EpiCdsp`, `EpiNpu`, `EpiGnss`, `EpiNfc`, `EpiIpa`, `EpiMbb`）はオンライン時に動作中なら Pass、異常があれば Fail、未導入なら非ブロッキングの Warn とします。
 - Windows Hello 指紋認証（`spacewar-fingerprint`）は、`SpacewarFpWbdi` デバイス、`SpacewarEngineAdapter.dll`、`WbioSrvc`、`SpacewarFodOverlay` を確認します（未導入時は Skip）。
 
 修復の規則です。
@@ -148,8 +152,9 @@ PowerShell は事実を集めて JSON で返すだけで、判定と修復の組
 
 - 追加するときに `ANDROID!` と大きさを確認し、SHA-256 を記録します。起動の直前にもう一度照合します。
 - 起動は `fastboot boot` だけです。端末には書き込みません。
-- GitHub の比較 API で、IRM 修正（`200bed84`）を含むビルドかどうかを判定します。修正がない UEFI では、8 コアで動かすとバグチェック 0x101 が起きます。
-- 推奨するのは、修正を含む `main` の最新ビルドです。なければ、修正を含む最新のビルドを示します。
+- GitHub Actions の成果物は `uefi-spacewar-RELEASE`（v36 `4f73276` 以降）を優先して取得し、古いワークフロー実行には旧 `uefi-spacewar` へフォールバックします。
+- GitHub の比較 API で、必須の IRM 修正（`200bed84`）および推奨ベースライン v38（`a8ca635`: 26H2 KEP + `UfsGuardDxe` LUN 1-4 WP・22H2 互換）を含むビルドかどうかを判定します。
+- 推奨するのは、v38 以降を含む `main` の最新ビルドです。なければ必須修正を含む最新のビルドを示します。
 
 ## 8. 画面
 

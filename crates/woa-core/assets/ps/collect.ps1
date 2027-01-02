@@ -76,11 +76,14 @@ try {
     foreach ($name in $P.services) { $services[$name] = Get-Dword "$cs\Services\$name" 'Start' }
     $out.services = $services
 
+    $out.wdog_ext_present = [bool](Test-Key "$cs\Control\OSExtensionDatabase\VEN_QCOM&DEV_100B")
+
     $qt = "$cs\Services\QcTrEE\Parameters"
     $out.qctree = [ordered]@{
         exists = [bool](Test-Key $qt)
         fs_listener = (Get-Dword $qt 'FSListener')
         qsee_log_buffer = (Get-Dword $qt 'QseeLogBuffer')
+        register_shm_bridge = (Get-Dword $qt 'RegisterShmBridge')
         secure_services = @(foreach ($n in @(Get-Names "$qt\SecureServices")) {
             [ordered]@{ guid = $n; enabled = (Get-Dword "$qt\SecureServices\$n" 'Enabled') }
         })
@@ -109,6 +112,22 @@ try {
     })
 
     $out.sleep_study_disabled = Get-Dword "$cs\Control\Power" 'SleepStudyDisabled'
+    $out.prevent_device_encryption = Get-Dword "$cs\Control\BitLocker" 'PreventDeviceEncryption'
+    $out.hibernate_enabled = Get-Dword "$cs\Control\Power" 'HibernateEnabled'
+    $out.hiberboot_enabled = Get-Dword "$cs\Control\Session Manager\Power" 'HiberbootEnabled'
+    $out.disable_delete_notify = Get-Dword "$cs\Control\FileSystem" 'DisableDeleteNotify'
+    $diskLfRaw = Get-Raw "$cs\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}" 'LowerFilters'
+    $out.disk_lower_filters = @(if ($diskLfRaw -is [string[]]) {
+        $diskLfRaw | Where-Object { $_ }
+    } elseif ($diskLfRaw -is [string] -and $diskLfRaw) {
+        $diskLfRaw
+    })
+    $out.epi_sensor_rpc_exists = [bool](Test-Key "$cs\Services\EpiSensorRpc")
+    $out.epi_sensor_rpc_auto_attach = if ($out.epi_sensor_rpc_exists) {
+        Get-Dword "$cs\Services\EpiSensorRpc\Parameters" 'AutoAttach'
+    } else {
+        $null
+    }
 
     $sysprep = "$root\Setup\Status\SysprepStatus"
     $child = "$root\Setup\Status\ChildCompletion"
@@ -159,6 +178,20 @@ try {
                 name = $adspHit.FriendlyName
             }
         } else { $null }
+        $optInPnp = [ordered]@{}
+        if ($P.opt_in_devices) {
+            foreach ($od in $P.opt_in_devices) {
+                $hit = $all | Where-Object { $_.InstanceId -like $od.match } |
+                    Sort-Object { [string]$_.Status -ne 'OK' } | Select-Object -First 1
+                if ($hit) {
+                    $optInPnp[$od.id] = [ordered]@{
+                        status = [string]$hit.Status
+                        problem = [string]$hit.Problem
+                        name = $hit.FriendlyName
+                    }
+                }
+            }
+        }
         $qupSvcs = if ($P.qup_services) { @($P.qup_services) } else { @('EpiI2c', 'EpiI2cSpb', 'EpiUart', 'EpiGpi', 'EpiSpi') }
         $qup = @(foreach ($svc in $qupSvcs) {
             $devs = @($all | Where-Object { $_.Service -eq $svc })
@@ -222,8 +255,11 @@ try {
             cpus = [int64]$csInfo.NumberOfLogicalProcessors
             total_ram_mb = [int64][Math]::Round($csInfo.TotalPhysicalMemory / 1MB)
             pnp = @(foreach ($item in $P.pnp) {
-                $hit = $all | Where-Object { $_.InstanceId -like $item.match } |
-                    Sort-Object { [string]$_.Status -ne 'OK' } | Select-Object -First 1
+                $hit = $all | Where-Object {
+                    ($item.match -and $_.InstanceId -like $item.match) -or
+                    ($item.service -and $_.Service -eq $item.service) -or
+                    ($item.name_match -and $_.FriendlyName -like $item.name_match)
+                } | Sort-Object { [string]$_.Status -ne 'OK' } | Select-Object -First 1
                 $row = [ordered]@{ key = $item.key; id = $null; status = $null; problem = $null; name = $null; version = $null }
                 if ($hit) {
                     $row.id = $hit.InstanceId
@@ -235,6 +271,7 @@ try {
                 $row
             })
             adsp = $adsp
+            opt_in_pnp = $optInPnp
             qup = $qup
             fingerprint = $fingerprint
             display_adapters = $displayAdapters

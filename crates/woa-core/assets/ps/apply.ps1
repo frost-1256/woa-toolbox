@@ -5,7 +5,7 @@ $failure = ''
 $mounted = @()
 $stamp = $P.stamp
 $kinds = @($P.ops | ForEach-Object { $_.op })
-$needsSys = [bool]($kinds -match '^(dword|string|import)$')
+$needsSys = [bool]($kinds -match '^(dword|string|import|delete_key)$')
 $needsSam = $kinds -contains 'sam_time'
 $needsBcd = [bool]($kinds -match '^bcd_')
 $sysRoot = if ($offline) { $SysMount } else { 'SYSTEM' }
@@ -57,7 +57,7 @@ try {
     } elseif ($needsSys -or $needsBcd) {
         $dir = Join-Path $env:ProgramData "WoAToolbox\backup-$stamp"
         $null = [IO.Directory]::CreateDirectory($dir)
-        $paths = @($P.ops | Where-Object { $_.op -match '^(dword|string)$' } | ForEach-Object { $_.path }) + @($P.online_backup_keys)
+        $paths = @($P.ops | Where-Object { $_.op -match '^(dword|string|delete_key)$' } | ForEach-Object { $_.path }) + @($P.online_backup_keys)
         $i = 0
         foreach ($path in ($paths | Where-Object { $_ } | Select-Object -Unique)) {
             if (Test-Key "SYSTEM\$path") {
@@ -96,6 +96,13 @@ try {
                 $path = "$sysRoot\$($op.path)"
                 Set-Value $path $op.name ([string]$op.value) 'String' $false
                 Assert-Same $op.value (Get-Text $path $op.name) "$path\$($op.name)"
+            }
+            'delete_key' {
+                $path = "$sysRoot\$($op.path)"
+                if (Test-Key $path) {
+                    $Hklm.DeleteSubKeyTree($path, $false)
+                }
+                if (Test-Key $path) { throw "Read-back failed: key still exists HKLM\$path" }
             }
             'import' {
                 $file = Join-Path ([IO.Path]::GetTempPath()) ('woa_' + [guid]::NewGuid().ToString('N') + '.reg')

@@ -367,9 +367,17 @@ public sealed partial class MainWindow
                     {
                         titleRow.Children.Add(UiFactory.Pill("推奨", SemanticKind.Success));
                     }
+                    if (b.RecommendedFix == true)
+                    {
+                        titleRow.Children.Add(UiFactory.Pill("v38+ 推奨", SemanticKind.Success));
+                    }
                     if (b.IrmFix == true)
                     {
                         titleRow.Children.Add(UiFactory.Pill("修正入り", SemanticKind.Info));
+                    }
+                    if (!string.IsNullOrWhiteSpace(b.ArtifactName))
+                    {
+                        titleRow.Children.Add(UiFactory.Pill(b.ArtifactName, SemanticKind.Neutral));
                     }
                     left.Children.Add(titleRow);
                     left.Children.Add(UiFactory.SecondaryText($"{b.ImageName}  |  {b.Commit[..Math.Min(8, b.Commit.Length)]}  |  {b.CreatedAt}", mono: true));

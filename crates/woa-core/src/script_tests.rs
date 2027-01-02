@@ -59,7 +59,7 @@ function Add([string]$Path, [hashtable]$Values = @{}) {
     $key = $Hklm.CreateSubKey($Path)
     foreach ($n in $Values.Keys) {
         $v = $Values[$n]
-        $kind = if ($v -is [int]) { 'DWord' } elseif ($v -is [byte[]]) { 'Binary' } else { 'String' }
+        $kind = if ($v -is [int]) { 'DWord' } elseif ($v -is [byte[]]) { 'Binary' } elseif ($v -is [string[]]) { 'MultiString' } else { 'String' }
         $key.SetValue($n, $v, $kind)
     }
     $key.Dispose()
@@ -70,6 +70,7 @@ foreach ($cs in 'WOA_TB_SYS\ControlSet001', 'SYSTEM\CurrentControlSet') {
     Add "$acpi\QCOM0A1E\2&daba3ff&0" @{ DeviceDesc = 'no flags at all' }
     foreach ($id in 'QCOM0A1C', 'QCOM0AB0') { Add "$acpi\$id\2&daba3ff&0" @{ ConfigFlags = 1; DeviceDesc = 'x' } }
     Add "$acpi\VEN_QCOM&DEV_0A36&SUBSYS_IDP07325&REV_0118\0" @{ ConfigFlags = 0x40; DeviceDesc = 'gpu' }
+    Add "$cs\Control\OSExtensionDatabase\VEN_QCOM&DEV_100B" @{ ImagePath = 'HalExtQCWdogTimer7325.dll' }
     Add "$cs\Services\qci2c" @{ Start = 0; ImagePath = 'system32\drivers\qci2c.sys' }
     Add "$cs\Services\qci2c\Parameters" @{ Keep = 7 }
     Add "$cs\Services\cnghwassist" @{ Start = 4 }
@@ -78,12 +79,14 @@ foreach ($cs in 'WOA_TB_SYS\ControlSet001', 'SYSTEM\CurrentControlSet') {
     Add "$cs\Services\QcTrEE\Parameters\SecureServices\{16a1ab50-7413-4875-893d-2e5aa0b79888}" @{ Enabled = 1; Keep = 1 }
     Add "$cs\Services\QcTrEE\Parameters\SecureServices\{AE865C08-4A07-404D-BE51-D9A0465E23E5}" @{ Enabled = 0 }
     Add "$cs\Services\QcTrEE\Parameters\SecureServices\{00000000-0000-0000-0000-00000000000A}" @{ Enabled = 1 }
+    Add "$cs\Services\EpiSensorRpc" @{ Start = 3 }
     foreach ($s in 'IMEM', 'PGCM', 'PilConfig', 'SubsystemLoad\WPSS') { Add "$acpi\QCOM06E0\2&daba3ff&0\Device Parameters\$s" @{ Value = 1 } }
     foreach ($s in 'Desktop\0', 'Mappings', 'PDInfo') { Add "$acpi\QCOM0AE2\2&daba3ff&0\Device Parameters\$s" }
     $net = "$cs\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}"
     Add "$net\0001" @{ DriverDesc = 'Microsoft Kernel Debug Network Adapter' }
     Add "$net\0010" @{ DriverDesc = 'Qualcomm WCN6750 Wi-Fi 6E WiFiCx Network Adapter'; fwVersion = '00512'; GlobalDebugLogOutput = 1 }
     Add "$net\Properties"
+    Add "$cs\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}" @{ LowerFilters = [string[]]@('EpiUfsGuard') }
     Add "$cs\Control\Power" @{ HibernateEnabled = 0 }
     Add "$cs\Services\Epinephrine" @{ EpiWddmMode = 0; EpiWddmBootStrikes = 2 }
     $gpu = "$cs\Enum\ACPI\VEN_AKAT&DEV_0001&SUBSYS_IDP07325&REV_0118\0"
@@ -195,6 +198,7 @@ fn offline_diagnosis_repair_and_second_diagnosis() {
         "bcd_toxic",
         "disable_QCOM0A36",
         "disable_QCOM0A1E",
+        "wdog_ext_guard",
         "service_qci2c",
         "qctree_parameters",
         "wifi_wpss",
@@ -206,11 +210,29 @@ fn offline_diagnosis_repair_and_second_diagnosis() {
     ] {
         assert_eq!(status(id), Status::Fail, "{id}: {}", report.check(id).unwrap().detail);
     }
-    for id in ["bcd_nointegritychecks", "bcd_numproc", "disable_QCOM0A1B", "wlan_debug_log"] {
+    for id in [
+        "bcd_nointegritychecks",
+        "bcd_numproc",
+        "disable_QCOM0A1B",
+        "sensor_rpc_auto_attach",
+        "wlan_debug_log",
+        "bitlocker_prevent_enc",
+        "hiberboot_disabled",
+        "ufs_disable_delete_notify",
+    ] {
         assert_eq!(status(id), Status::Warn, "{id}: {}", report.check(id).unwrap().detail);
     }
-    for id in ["bcd_debug", "disable_QCOM0A1C", "service_cnghwassist", "service_QcTrEE", "wifi_pilc", "oobe_completion"]
-    {
+    for id in [
+        "bcd_debug",
+        "disable_QCOM0A1C",
+        "disable_QCOM0AB0",
+        "service_cnghwassist",
+        "service_QcTrEE",
+        "wifi_pilc",
+        "ufs_guard",
+        "hibernate_disabled",
+        "oobe_completion",
+    ] {
         assert_eq!(status(id), Status::Pass, "{id}: {}", report.check(id).unwrap().detail);
     }
 
@@ -255,7 +277,13 @@ fn offline_diagnosis_repair_and_second_diagnosis() {
         ("Services\\qci2c", "ImagePath", "system32\\drivers\\qci2c.sys"),
         ("Services\\qci2c\\Parameters", "Keep", "7"),
         ("Services\\QcTrEE\\Parameters", "SmbSizeInMB", "20"),
+        ("Services\\QcTrEE\\Parameters", "RegisterShmBridge", "1"),
         ("Services\\QcTrEE\\Parameters\\SecureServices\\{16A1AB50-7413-4875-893D-2E5AA0B79888}", "Keep", "1"),
+        ("Services\\EpiSensorRpc\\Parameters", "AutoAttach", "1"),
+        ("Control\\BitLocker", "PreventDeviceEncryption", "1"),
+        ("Control\\Session Manager\\Power", "HiberbootEnabled", "0"),
+        ("Control\\FileSystem", "DisableDeleteNotify", "1"),
+        ("Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}\\0010", "fwVersion", "00228"),
         ("Enum\\ACPI\\VEN_QCOM&DEV_0A36&SUBSYS_IDP07325&REV_0118\\0", "DeviceDesc", "gpu"),
         ("Enum\\ACPI\\VEN_QCOM&DEV_0A36&SUBSYS_IDP07325&REV_0118\\0", "ConfigFlags", "65"),
         ("Enum\\ACPI\\QCOM0AE2\\2&daba3ff&0\\Device Parameters\\Resources", "Restored", "5"),
@@ -328,7 +356,9 @@ fn online_collect_script_reads_adsp_qup_and_fingerprint() {
         Script::Collect,
         Some(
             "$k = $Hklm.CreateSubKey('SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM0A1B\\2&daba3ff&0'); \
-             $k.SetValue('ConfigFlags', 0, 'DWord'); $k.Dispose(); '{}'",
+             $k.SetValue('ConfigFlags', 0, 'DWord'); $k.Dispose(); \
+             $k2 = $Hklm.CreateSubKey('SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM0AB0\\2&daba3ff&0'); \
+             $k2.SetValue('ConfigFlags', 0, 'DWord'); $k2.Dispose(); '{}'",
         ),
         json!({}),
     );
@@ -337,10 +367,13 @@ function Get-CimInstance($ClassName) { [pscustomobject]@{ NumberOfLogicalProcess
 function Get-PnpDevice {
     @(
         [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A1B\2&daba3ff&0'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'Qualcomm(R) Audio DSP Subsystem Device'; Service = 'qcadsp' }
+        [pscustomobject]@{ InstanceId = 'ACPI\QCOM0AB0\2&daba3ff&0'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'EpiCdsp Compute DSP Device'; Service = 'EpiCdsp' }
         [pscustomobject]@{ InstanceId = 'ACPI\VEN_AKAT&DEV_0001\0'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'Akatsuki Epinephrine'; Service = 'Epinephrine' }
         [pscustomobject]@{ InstanceId = 'ACPI\FTSX3680\0'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'FT3680 Touch'; Service = 'FT3680Touch' }
         [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A6B\0'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'Bluetooth UART'; Service = 'EpiUart' }
         [pscustomobject]@{ InstanceId = 'WPSS\VEN_QCOM&DEV_0A28\0'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'WCN6750'; Service = 'qcwlan' }
+        [pscustomobject]@{ InstanceId = 'ROOT\EPIAUDIO\0000'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'EpiAudio'; Service = 'EpiAudio' }
+        [pscustomobject]@{ InstanceId = 'ROOT\EPINPU\0000'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'EpiNpu'; Service = 'EpiNpu' }
         [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A10\1'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'EpiI2c'; Service = 'EpiI2c' }
         [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A10\2'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'EpiI2cSpb 2'; Service = 'EpiI2cSpb' }
         [pscustomobject]@{ InstanceId = 'ACPI\QCOM0A10\A'; Status = 'OK'; Problem = 'CM_PROB_NONE'; FriendlyName = 'EpiI2cSpb A'; Service = 'EpiI2cSpb' }
@@ -384,9 +417,14 @@ function Test-Path($Path) { $Path -like '*SpacewarEngineAdapter.dll' }
 
     let report = doctor::evaluate(&facts, &WinTarget::Local);
     assert_eq!(report.check("disable_QCOM0A1B").unwrap().status, Status::Pass);
+    assert_eq!(report.check("disable_QCOM0AB0").unwrap().status, Status::Pass);
     assert_eq!(report.check("tscp").unwrap().status, Status::Skip);
     assert_eq!(report.check("qup_oss").unwrap().status, Status::Pass);
     assert_eq!(report.check("fingerprint").unwrap().status, Status::Pass);
+    assert_eq!(report.check("oss_audio").unwrap().status, Status::Pass);
+    assert_eq!(report.check("oss_cdsp").unwrap().status, Status::Pass);
+    assert_eq!(report.check("oss_npu").unwrap().status, Status::Pass);
+    assert_eq!(report.check("oss_mbb").unwrap().status, Status::Warn);
 }
 
 #[test]

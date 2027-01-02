@@ -14,10 +14,16 @@ use crate::{Error, Result, sha256_hex};
 
 pub const REPOSITORY: &str = "frost-1256/Mu-Silicium";
 pub const MAIN_BRANCH: &str = "main";
-pub const ARTIFACT: &str = "uefi-spacewar";
+/// Primary GitHub Actions artifact name since Mu-Silicium v36 (`4f73276`).
+pub const ARTIFACT: &str = "uefi-spacewar-RELEASE";
+/// Legacy artifact name for pre-v36 workflow runs.
+pub const LEGACY_ARTIFACT: &str = "uefi-spacewar";
 /// First commit with the IRM fix. Older images need `numproc=4` or crash with 0x101.
 pub const IRM_FIX_COMMIT: &str = "200bed848af1feb2a10900ee1e0ca285c0ebb1b8";
 pub const IRM_TAG: &str = "irm-fix";
+/// Recommended v38 RELEASE baseline (26H2 KEP + UfsGuardDxe LUN 1-4 hardware WP + 22H2 compatible).
+pub const V38_RECOMMENDED_COMMIT: &str = "a8ca635755432d85032613549f65b60895d1a7ea";
+pub const V38_TAG: &str = "v38-26h2-ufsguard";
 const MAX_IMAGE: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +76,11 @@ pub struct Entry {
 
 impl Entry {
     pub fn has_irm_fix(&self) -> bool {
-        self.tags.iter().any(|t| t == IRM_TAG)
+        self.tags.iter().any(|t| t == IRM_TAG || t == V38_TAG)
+    }
+
+    pub fn has_v38_baseline(&self) -> bool {
+        self.tags.iter().any(|t| t == V38_TAG)
     }
 }
 
@@ -253,6 +263,12 @@ pub struct Build {
     pub size: u64,
     /// Contains the required fix (e.g. IRM fix on spacewar). `None` when not applicable or unknown.
     pub irm_fix: Option<bool>,
+    /// Contains the newer recommended baseline (e.g. v38 26H2 KEP + UfsGuardDxe).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended_fix: Option<bool>,
+    /// Matched GitHub Actions artifact name (e.g. `uefi-spacewar-RELEASE` or fallback `uefi-spacewar`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub artifact_name: String,
     #[serde(skip)]
     artifact_id: u64,
     #[serde(skip)]
@@ -283,11 +299,20 @@ pub struct Builds {
     /// Label of the required fix check when configured by the device profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required_fix_label: Option<String>,
+    /// Label of the recommended baseline check when configured by the device profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended_label: Option<String>,
 }
 
 impl Builds {
-    /// The newest recommended build. When a required fix commit is configured, prefers builds with that fix.
+    /// The newest recommended build. Prefers builds with the recommended baseline (`v38+`),
+    /// then falls back to builds with the required fix (`irm_fix`), then newest `main`.
     pub fn recommended(&self) -> Option<&Build> {
+        let has_rec = self.builds.iter().any(|b| b.recommended_fix == Some(true));
+        if has_rec {
+            let rec = |b: &&Build| b.recommended_fix == Some(true);
+            return self.builds.iter().filter(rec).find(|b| b.is_main()).or_else(|| self.builds.iter().find(rec));
+        }
         if self.required_fix_label.is_some() || self.builds.iter().any(|b| b.irm_fix.is_some()) {
             let fixed = |b: &&Build| b.irm_fix == Some(true);
             self.builds.iter().filter(fixed).find(|b| b.is_main()).or_else(|| self.builds.iter().find(fixed))
@@ -299,19 +324,33 @@ impl Builds {
     /// What the user has to know before choosing.
     pub fn warning(&self) -> Option<String> {
         let has_fix_policy = self.required_fix_label.is_some() || self.builds.iter().any(|b| b.irm_fix.is_some());
-        if !has_fix_policy {
-            return None;
+        if has_fix_policy {
+            let label = self.required_fix_label.as_deref().unwrap_or("IRM 修正（0x101 対策）");
+            let main = self.builds.iter().find(|b| b.is_main());
+            match (main, self.recommended()) {
+                (Some(m), _) if m.irm_fix == Some(true) => {}
+                (_, Some(best)) => {
+                    return Some(format!(
+                        "main には {label}入りのビルドがまだありません。修正入りで最新なのは #{}（{}）です",
+                        best.run_number, best.branch
+                    ));
+                }
+                _ => return Some(format!("{label}入りのビルドが見つかりません")),
+            }
         }
-        let label = self.required_fix_label.as_deref().unwrap_or("IRM 修正（0x101 対策）");
-        let main = self.builds.iter().find(|b| b.is_main());
-        match (main, self.recommended()) {
-            (Some(m), _) if m.irm_fix == Some(true) => None,
-            (_, Some(best)) => Some(format!(
-                "main には {label}入りのビルドがまだありません。修正入りで最新なのは #{}（{}）です",
-                best.run_number, best.branch
-            )),
-            _ => Some(format!("{label}入りのビルドが見つかりません")),
+        if let Some(rec_label) = self.recommended_label.as_deref().filter(|s| !s.is_empty()) {
+            let main = self.builds.iter().find(|b| b.is_main());
+            let best_rec = self.builds.iter().find(|b| b.recommended_fix == Some(true));
+            if let Some(best) = best_rec
+                && main.is_none_or(|m| m.recommended_fix != Some(true))
+            {
+                return Some(format!(
+                    "main に {rec_label} がまだありません。推奨の最新ビルドは #{}（{}）です",
+                    best.run_number, best.branch
+                ));
+            }
         }
+        None
     }
 }
 
@@ -401,26 +440,63 @@ impl<'a> GitHub<'a> {
     }
 
     /// Successful builds whose artifact still exists, newest first.
+    /// Matches `profile.artifact` first (e.g. `uefi-spacewar-RELEASE`), falling back to
+    /// `profile.fallback_artifacts` (e.g. legacy `uefi-spacewar`) for older workflow runs.
     pub fn builds(&self) -> Result<Builds> {
         if !self.profile.has_github() {
             return Err(Error::invalid("このデバイスプロファイルには UEFI の GitHub Actions 設定がありません"));
         }
         let workflow = &self.profile.workflow;
-        let artifact_name = &self.profile.artifact;
+        let candidates = self.profile.artifact_candidates();
         let main_branch =
             if self.profile.main_branch.trim().is_empty() { MAIN_BRANCH } else { self.profile.main_branch.trim() };
         let image_prefix =
             if self.profile.image_prefix.trim().is_empty() { "Mu-woa" } else { self.profile.image_prefix.trim() };
 
         let runs: RunList = self.api(&format!("actions/workflows/{workflow}/runs?status=success&per_page=30"))?;
-        let artifacts: ArtifactList = self.api(&format!("actions/artifacts?name={artifact_name}&per_page=50"))?;
-        let mut builds = Vec::new();
-        for run in runs.workflow_runs {
-            let artifact = artifacts
-                .artifacts
+        let mut matched: Vec<Option<(String, Artifact)>> =
+            std::iter::repeat_with(|| None).take(runs.workflow_runs.len()).collect();
+        for (idx, artifact_name) in candidates.iter().enumerate() {
+            let need_more = runs
+                .workflow_runs
                 .iter()
-                .find(|a| !a.expired && a.workflow_run.as_ref().is_some_and(|r| r.id == run.id));
-            if let Some(artifact) = artifact.filter(|_| is_commit(&run.head_sha)) {
+                .zip(matched.iter())
+                .any(|(run, slot)| slot.is_none() && is_commit(&run.head_sha));
+            if !need_more {
+                break;
+            }
+            let list: ArtifactList = match self.api(&format!("actions/artifacts?name={artifact_name}&per_page=50")) {
+                Ok(list) => list,
+                // Only fail on the primary artifact query; fallback errors should not hide valid primary builds.
+                Err(err) if idx == 0 => return Err(err),
+                Err(_) => continue,
+            };
+            for (run, slot) in runs.workflow_runs.iter().zip(matched.iter_mut()) {
+                if slot.is_some() || !is_commit(&run.head_sha) {
+                    continue;
+                }
+                if let Some(artifact) = list
+                    .artifacts
+                    .iter()
+                    .find(|a| !a.expired && a.workflow_run.as_ref().is_some_and(|r| r.id == run.id))
+                {
+                    *slot = Some((
+                        (*artifact_name).to_owned(),
+                        Artifact {
+                            id: artifact.id,
+                            size_in_bytes: artifact.size_in_bytes,
+                            expired: artifact.expired,
+                            digest: artifact.digest.clone(),
+                            workflow_run: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        let mut builds = Vec::new();
+        for (run, slot) in runs.workflow_runs.into_iter().zip(matched) {
+            if let Some((artifact_name, artifact)) = slot {
                 builds.push(Build {
                     run_number: run.run_number,
                     branch: run.head_branch.unwrap_or_default(),
@@ -428,8 +504,10 @@ impl<'a> GitHub<'a> {
                     created_at: run.created_at,
                     size: artifact.size_in_bytes,
                     irm_fix: None,
+                    recommended_fix: None,
+                    artifact_name,
                     artifact_id: artifact.id,
-                    digest: artifact.digest.clone(),
+                    digest: artifact.digest,
                     main_branch: main_branch.to_owned(),
                     image_prefix: image_prefix.to_owned(),
                 });
@@ -451,8 +529,33 @@ impl<'a> GitHub<'a> {
                 };
             }
         }
+        if let Some(rec_commit) = self.profile.recommended_commit.as_deref().filter(|c| !c.is_empty()) {
+            let mut known: Vec<(String, Option<bool>)> = Vec::new();
+            for build in &mut builds {
+                // Skip compare when the older required fix is already known to be absent.
+                if build.irm_fix == Some(false) {
+                    build.recommended_fix = Some(false);
+                    continue;
+                }
+                let answer = known.iter().find(|(c, _)| *c == build.commit).map(|(_, a)| *a);
+                build.recommended_fix = match answer {
+                    Some(answer) => answer,
+                    None if known.len() < 8 => {
+                        let answer = self.contains_fix(rec_commit, &build.commit).ok();
+                        known.push((build.commit.clone(), answer));
+                        answer
+                    }
+                    None => None,
+                };
+            }
+        }
         let main_head = self.api::<Branch>(&format!("branches/{main_branch}")).ok().map(|b| b.commit.sha);
-        Ok(Builds { builds, main_head, required_fix_label: self.profile.required_fix_label.clone() })
+        Ok(Builds {
+            builds,
+            main_head,
+            required_fix_label: self.profile.required_fix_label.clone(),
+            recommended_label: self.profile.recommended_label.clone(),
+        })
     }
 
     fn contains_fix(&self, fix_commit: &str, commit: &str) -> Result<bool> {
@@ -630,6 +733,65 @@ mod tests {
             assert_eq!(*with_token, url.starts_with("https://api.github.com/"), "{url}");
             assert!(!url.contains("token-for-test"));
         }
+    }
+
+    #[test]
+    fn release_artifact_is_preferred_with_legacy_fallback_and_v38_recommendation() {
+        struct MixedHttp;
+        impl Http for MixedHttp {
+            fn get(&self, url: &str, _token: Option<&Secret>) -> Result<Response> {
+                const V38: &str = V38_RECOMMENDED_COMMIT;
+                const IRM: &str = IRM_FIX_COMMIT;
+                const OLD: &str = "d3e98b51d3e98b51d3e98b51d3e98b51d3e98b51";
+                let body = if url.contains("/workflows/spacewar.yml/runs") {
+                    serde_json::json!({ "workflow_runs": [
+                        { "id": 103, "run_number": 110, "head_branch": "main", "head_sha": V38, "created_at": "2027-01-02T03:00:00Z" },
+                        { "id": 102, "run_number": 86, "head_branch": "test/v34b-akat-irm-fix", "head_sha": IRM, "created_at": "2026-12-25T09:00:00Z" },
+                        { "id": 101, "run_number": 82, "head_branch": "main", "head_sha": OLD, "created_at": "2026-11-07T09:00:00Z" },
+                    ]})
+                } else if url.contains("/actions/artifacts?name=uefi-spacewar-RELEASE") {
+                    // v38 has RELEASE artifact (id 300); older runs do not.
+                    serde_json::json!({ "artifacts": [
+                        { "id": 300, "size_in_bytes": 1_300_000, "expired": false, "workflow_run": { "id": 103 } },
+                    ]})
+                } else if url.contains("/actions/artifacts?name=uefi-spacewar&") {
+                    // Legacy fallback covers pre-v36 runs AND also has an entry for 103 that must NOT win over RELEASE.
+                    serde_json::json!({ "artifacts": [
+                        { "id": 301, "size_in_bytes": 1_100_000, "expired": false, "workflow_run": { "id": 103 } },
+                        { "id": 200, "size_in_bytes": 1_244_053, "expired": false, "workflow_run": { "id": 102 } },
+                        { "id": 100, "size_in_bytes": 1_200_000, "expired": false, "workflow_run": { "id": 101 } },
+                    ]})
+                } else if url.ends_with(&format!("/compare/{IRM}...{V38}"))
+                    || url.ends_with(&format!("/compare/{IRM}...{IRM}"))
+                    || url.ends_with(&format!("/compare/{V38}...{V38}"))
+                {
+                    serde_json::json!({ "status": "ahead" })
+                } else if url.contains("/compare/") {
+                    serde_json::json!({ "status": "behind" })
+                } else if url.ends_with("/branches/main") {
+                    serde_json::json!({ "commit": { "sha": V38 } })
+                } else {
+                    return Ok(Response { status: 404, ..Response::default() });
+                };
+                Ok(Response { status: 200, location: None, body: body.to_string().into_bytes() })
+            }
+        }
+
+        let list = GitHub::new(&MixedHttp, Secret::default()).builds().unwrap();
+        assert_eq!(list.builds.len(), 3);
+        assert_eq!(list.builds[0].run_number, 110);
+        assert_eq!(list.builds[0].artifact_name, "uefi-spacewar-RELEASE");
+        assert_eq!(list.builds[0].artifact_id, 300);
+        assert_eq!(list.builds[0].irm_fix, Some(true));
+        assert_eq!(list.builds[0].recommended_fix, Some(true));
+        assert_eq!(list.builds[1].run_number, 86);
+        assert_eq!(list.builds[1].artifact_name, "uefi-spacewar");
+        assert_eq!(list.builds[1].irm_fix, Some(true));
+        assert_eq!(list.builds[1].recommended_fix, Some(false));
+        assert_eq!(list.builds[2].run_number, 82);
+        assert_eq!(list.builds[2].artifact_name, "uefi-spacewar");
+        assert_eq!(list.recommended().unwrap().run_number, 110);
+        assert_eq!(list.warning(), None);
     }
 
     #[test]

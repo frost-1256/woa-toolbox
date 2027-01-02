@@ -38,12 +38,22 @@ fn healthy_phone_passes_online_and_offline() {
             .collect();
         assert!(bad.is_empty(), "{bad:?}");
         assert!(report.recommended().is_empty());
-        // The 22 checks of spacewar-doctor.ps1 plus nine additions (including OSS QUPv3 and fingerprint).
-        assert_eq!(report.checks.len(), 31);
+        // 54 checks covering spacewar-doctor.ps1 + 26H2 + UFS 3-layer guard + full OSS driver stack.
+        assert_eq!(report.checks.len(), 54);
         assert_eq!(report.check("disable_QCOM0A1B").unwrap().status, Status::Pass);
+        assert_eq!(report.check("disable_QCOM0AB0").unwrap().status, Status::Pass);
+        assert_eq!(report.check("wdog_ext_guard").unwrap().status, Status::Pass);
+        assert_eq!(report.check("ufs_guard").unwrap().status, Status::Pass);
+        assert_eq!(report.check("bitlocker_prevent_enc").unwrap().status, Status::Pass);
+        assert_eq!(report.check("hibernate_disabled").unwrap().status, Status::Pass);
+        assert_eq!(report.check("hiberboot_disabled").unwrap().status, Status::Pass);
+        assert_eq!(report.check("ufs_disable_delete_notify").unwrap().status, Status::Pass);
+        assert_eq!(report.check("sensor_rpc_auto_attach").unwrap().status, Status::Pass);
         let expected_hw = if is_offline { Status::Skip } else { Status::Pass };
         assert_eq!(report.check("qup_oss").unwrap().status, expected_hw);
         assert_eq!(report.check("fingerprint").unwrap().status, expected_hw);
+        assert_eq!(report.check("oss_audio").unwrap().status, expected_hw);
+        assert_eq!(report.check("oss_npu").unwrap().status, expected_hw);
         assert_eq!(report.check("tscp").unwrap().status, Status::Skip);
     }
 }
@@ -81,7 +91,33 @@ fn every_kit_check_is_present_and_ids_are_unique() {
         let expected = if id == "tscp" { Status::Skip } else { Status::Pass };
         assert!(report.check(id).is_some_and(|c| c.status == expected), "{id}");
     }
-    for id in ["qup_oss", "fingerprint"] {
+    for id in [
+        "wdog_ext_guard",
+        "ufs_guard",
+        "bitlocker_prevent_enc",
+        "hibernate_disabled",
+        "hiberboot_disabled",
+        "ufs_disable_delete_notify",
+        "sensor_rpc_auto_attach",
+        "qup_oss",
+        "fingerprint",
+        "oss_audio",
+        "oss_glyph",
+        "oss_sensor_rpc",
+        "oss_sensors",
+        "oss_haptics",
+        "oss_pmic_glink",
+        "oss_port",
+        "oss_flash",
+        "oss_cam_avs",
+        "oss_venus",
+        "oss_cdsp",
+        "oss_npu",
+        "oss_gnss",
+        "oss_nfc",
+        "oss_ipa",
+        "oss_mbb",
+    ] {
         assert!(report.check(id).is_some_and(|c| c.status == Status::Pass), "{id}");
     }
     let mut ids: Vec<_> = report.checks.iter().map(|c| &c.id).collect();
@@ -142,7 +178,7 @@ fn without_an_esp_the_boot_configuration_is_skipped() {
 
 #[test]
 fn enabled_subsystems_are_switched_off_and_other_flags_kept() {
-    for (index, id) in [(1, "QCOM0A1C"), (2, "QCOM0A1E"), (3, "QCOM0AB0"), (4, "QCOM0A36")] {
+    for (index, id) in [(1, "QCOM0A1C"), (2, "QCOM0A1E"), (4, "QCOM0A36")] {
         let check_id = format!("disable_{id}");
         let (facts, report, check) = broken(true, &check_id, |f| {
             f["devices"][index]["instances"][0]["config_flags"] = json!(0x40);
@@ -160,6 +196,59 @@ fn enabled_subsystems_are_switched_off_and_other_flags_kept() {
             broken(true, &check_id, |f| f["devices"][index]["instances"][0]["config_flags"] = Value::Null);
         assert_eq!(check.status, Status::Fail);
     }
+}
+
+#[test]
+fn cdsp_states_for_oss_and_minimal_installs() {
+    // Online with ConfigFlags=0 and CDSP PnP OK -> Pass with no repair (EpiCdsp + EpiNpu).
+    let (_, report) = report_of(&healthy_example(false));
+    let check = report.check("disable_QCOM0AB0").unwrap();
+    assert_eq!(check.status, Status::Pass);
+    assert!(check.detail.contains("ConfigFlags=0") && check.detail.contains("EpiCdsp"), "{}", check.detail);
+    assert!(check.repair.is_none());
+
+    // Disabled (ConfigFlags=1) passes both online and offline.
+    for is_offline in [true, false] {
+        let (.., check) = broken(is_offline, "disable_QCOM0AB0", |f| {
+            f["devices"][3]["instances"][0]["config_flags"] = json!(1);
+        });
+        assert_eq!(check.status, Status::Pass);
+        assert!(check.detail.contains("ConfigFlags=1"), "{}", check.detail);
+        assert!(check.repair.is_none());
+    }
+
+    // Online with ConfigFlags=0 but CDSP PnP broken -> Warn + opt-in repair (even when ADSP is OK).
+    let (facts, report, check) = broken(false, "disable_QCOM0AB0", |f| {
+        f["devices"][3]["instances"][0]["config_flags"] = json!(0x40);
+        f["online"]["opt_in_pnp"]["QCOM0AB0"]["status"] = json!("Error");
+        f["online"]["opt_in_pnp"]["QCOM0AB0"]["problem"] = json!("CM_PROB_FAILED_START");
+    });
+    assert_eq!(check.status, Status::Warn);
+    assert!(check.detail.contains("CM_PROB_FAILED_START"), "{}", check.detail);
+    assert!(!check.repair.as_ref().unwrap().recommended);
+    assert!(ops_for(&facts, &report, "disable_QCOM0AB0")[0].contains("ConfigFlags = dword:00000041"));
+
+    // Offline with ConfigFlags=0 -> Warn + opt-in repair.
+    let (facts, report, check) = broken(true, "disable_QCOM0AB0", |f| {
+        f["devices"][3]["instances"][0]["config_flags"] = json!(0);
+    });
+    assert_eq!(check.status, Status::Warn);
+    assert!(!check.repair.as_ref().unwrap().recommended);
+    assert!(ops_for(&facts, &report, "disable_QCOM0AB0")[0].contains("ConfigFlags = dword:00000001"));
+}
+
+#[test]
+fn wdog_ext_guard_fails_when_present_and_deletes_key() {
+    let (facts, report, check) = broken(true, "wdog_ext_guard", |f| {
+        f["wdog_ext_present"] = json!(true);
+    });
+    assert_eq!(check.status, Status::Fail);
+    assert!(check.detail.contains("0x124"), "{}", check.detail);
+    assert!(check.repair.as_ref().unwrap().recommended);
+    assert_eq!(
+        repair_ops(&facts, &report, &["wdog_ext_guard".into()], None).unwrap(),
+        [SystemOp::DeleteKey { path: "ControlSet001\\Control\\OSExtensionDatabase\\VEN_QCOM&DEV_100B".into() }]
+    );
 }
 
 #[test]
@@ -186,6 +275,8 @@ fn adsp_states_for_modern_and_legacy_dsdt() {
         f["devices"][0]["instances"][0]["config_flags"] = json!(0x40);
         f["online"]["adsp"]["status"] = json!("Error");
         f["online"]["adsp"]["problem"] = json!("CM_PROB_FAILED_START");
+        f["online"]["opt_in_pnp"]["QCOM0A1B"]["status"] = json!("Error");
+        f["online"]["opt_in_pnp"]["QCOM0A1B"]["problem"] = json!("CM_PROB_FAILED_START");
     });
     assert_eq!(check.status, Status::Warn);
     assert!(check.detail.contains("CM_PROB_FAILED_START"), "{}", check.detail);
@@ -195,6 +286,7 @@ fn adsp_states_for_modern_and_legacy_dsdt() {
 
     let (.., check) = broken(false, "disable_QCOM0A1B", |f| {
         f["online"]["adsp"] = Value::Null;
+        f["online"]["opt_in_pnp"].as_object_mut().unwrap().remove("QCOM0A1B");
     });
     assert_eq!(check.status, Status::Warn);
     assert!(!check.repair.as_ref().unwrap().recommended);
@@ -299,13 +391,19 @@ fn qctree_parameters_go_back_to_the_verified_values() {
     let extra = "{00000000-0000-0000-0000-000000000001}";
     let (facts, report, check) = broken(true, "qctree_parameters", |f| {
         f["qctree"]["fs_listener"] = json!(1);
+        f["qctree"]["register_shm_bridge"] = json!(0);
         f["qctree"]["secure_services"][0]["enabled"] = json!(0);
         f["qctree"]["secure_services"][3]["enabled"] = json!(1);
     });
     assert_eq!(check.status, Status::Fail);
-    assert!(check.detail.contains("FSListener=1"), "{}", check.detail);
+    assert!(check.detail.contains("FSListener=1") && check.detail.contains("RegisterShmBridge=0"), "{}", check.detail);
     let ops = ops_for(&facts, &report, "qctree_parameters").join("\n");
-    assert!(ops.contains("FSListener = dword:00000000") && ops.contains("QseeLogBuffer = dword:00000000"));
+    assert!(
+        ops.contains("FSListener = dword:00000000")
+            && ops.contains("QseeLogBuffer = dword:00000000")
+            && ops.contains("RegisterShmBridge = dword:00000001"),
+        "{ops}"
+    );
     assert!(ops.contains(&format!("{}  Enabled = dword:00000001", SECURE_SERVICES[0])), "{ops}");
     assert!(ops.contains(&format!("{extra}  Enabled = dword:00000000")), "{ops}");
 
@@ -391,10 +489,31 @@ fn saved_files_cannot_reach_other_keys() {
 
 #[test]
 fn wlan_firmware_version_and_debug_log() {
+    // Both 00228 (Nothing OEM stock wpss.mbn, preferred) and 00816 (legacy Kodiak) must PASS with no repair.
+    for accepted in ["00228", "00816"] {
+        let (.., check) = broken(true, "wlan_fw_version", |f| f["wlan"][0]["fw_version"] = json!(accepted));
+        assert_eq!(check.status, Status::Pass, "accepted={accepted}");
+        assert_eq!(check.detail, accepted);
+        assert!(check.repair.is_none(), "must never repair accepted fwVersion {accepted}");
+    }
+
+    // Invalid fwVersion fails and repairs to 00228 (preferred default), never 00816.
     let (facts, report, check) = broken(true, "wlan_fw_version", |f| f["wlan"][0]["fw_version"] = json!("00512"));
     assert_eq!(check.status, Status::Fail);
-    assert!(check.detail.contains("00512"));
-    assert!(ops_for(&facts, &report, "wlan_fw_version")[0].ends_with("\\0010  fwVersion = \"00816\""));
+    assert!(check.detail.contains("00512") && check.detail.contains("00228") && check.detail.contains("00816"));
+    assert!(ops_for(&facts, &report, "wlan_fw_version")[0].ends_with("\\0010  fwVersion = \"00228\""));
+
+    // When one entry already has 00228 and another is invalid, repair touches ONLY the invalid entry.
+    let (facts, report, check) = broken(true, "wlan_fw_version", |f| {
+        f["wlan"] = json!([
+            { "key": "0010", "desc": "WCN6750", "fw_version": "00228", "debug_log": 0 },
+            { "key": "0011", "desc": "WCN6750", "fw_version": "00512", "debug_log": 0 },
+        ]);
+    });
+    assert_eq!(check.status, Status::Fail);
+    let ops = ops_for(&facts, &report, "wlan_fw_version");
+    assert_eq!(ops.len(), 1);
+    assert!(ops[0].ends_with("\\0011  fwVersion = \"00228\""), "{ops:?}");
 
     let (facts, report, check) = broken(true, "wlan_debug_log", |f| f["wlan"][0]["debug_log"] = json!(1));
     assert_eq!(check.status, Status::Warn);
@@ -402,6 +521,91 @@ fn wlan_firmware_version_and_debug_log() {
 
     let (.., check) = broken(true, "wlan_fw_version", |f| f["wlan"] = json!([]));
     assert_eq!(check.status, Status::Warn);
+}
+
+#[test]
+fn ufs_guard_power_bitlocker_and_sensor_rpc_checks() {
+    // EpiUfsGuard missing -> Warn with no automatic repair (adding without .sys would BSOD).
+    let (.., check) = broken(true, "ufs_guard", |f| f["disk_lower_filters"] = json!([]));
+    assert_eq!(check.status, Status::Warn);
+    assert!(check.repair.is_none());
+
+    // PreventDeviceEncryption != 1 -> Warn + repair to 1.
+    let (facts, report, check) = broken(true, "bitlocker_prevent_enc", |f| f["prevent_device_encryption"] = Value::Null);
+    assert_eq!(check.status, Status::Warn);
+    assert_eq!(
+        ops_for(&facts, &report, "bitlocker_prevent_enc"),
+        ["SYSTEM\\ControlSet001\\Control\\BitLocker  PreventDeviceEncryption = dword:00000001（キーが無ければ作成）"]
+    );
+
+    // HibernateEnabled != 0 -> Warn + repair to 0.
+    let (facts, report, check) = broken(true, "hibernate_disabled", |f| f["hibernate_enabled"] = json!(1));
+    assert_eq!(check.status, Status::Warn);
+    assert_eq!(
+        ops_for(&facts, &report, "hibernate_disabled"),
+        ["SYSTEM\\ControlSet001\\Control\\Power  HibernateEnabled = dword:00000000（キーが無ければ作成）"]
+    );
+
+    // HiberbootEnabled != 0 -> Warn + repair to 0.
+    let (facts, report, check) = broken(true, "hiberboot_disabled", |f| f["hiberboot_enabled"] = json!(1));
+    assert_eq!(check.status, Status::Warn);
+    assert_eq!(
+        ops_for(&facts, &report, "hiberboot_disabled"),
+        ["SYSTEM\\ControlSet001\\Control\\Session Manager\\Power  HiberbootEnabled = dword:00000000（キーが無ければ作成）"]
+    );
+
+    // DisableDeleteNotify != 1 -> Warn + repair to 1.
+    let (facts, report, check) = broken(true, "ufs_disable_delete_notify", |f| f["disable_delete_notify"] = json!(0));
+    assert_eq!(check.status, Status::Warn);
+    assert_eq!(
+        ops_for(&facts, &report, "ufs_disable_delete_notify"),
+        ["SYSTEM\\ControlSet001\\Control\\FileSystem  DisableDeleteNotify = dword:00000001（キーが無ければ作成）"]
+    );
+
+    // EpiSensorRpc absent -> Skip; present with AutoAttach=0 -> Warn + repair to 1.
+    let (.., check) = broken(true, "sensor_rpc_auto_attach", |f| {
+        f["epi_sensor_rpc_exists"] = json!(false);
+        f["epi_sensor_rpc_auto_attach"] = Value::Null;
+    });
+    assert_eq!(check.status, Status::Skip);
+    assert!(check.repair.is_none());
+
+    let (facts, report, check) = broken(true, "sensor_rpc_auto_attach", |f| {
+        f["epi_sensor_rpc_exists"] = json!(true);
+        f["epi_sensor_rpc_auto_attach"] = json!(0);
+    });
+    assert_eq!(check.status, Status::Warn);
+    assert_eq!(
+        ops_for(&facts, &report, "sensor_rpc_auto_attach"),
+        ["SYSTEM\\ControlSet001\\Services\\EpiSensorRpc\\Parameters  AutoAttach = dword:00000001（キーが無ければ作成）"]
+    );
+}
+
+#[test]
+fn optional_oss_drivers_pass_fail_warn_and_skip_offline() {
+    let (_, offline_report) = report_of(&healthy_example(true));
+    assert_eq!(offline_report.check("oss_audio").unwrap().status, Status::Skip);
+    assert_eq!(offline_report.check("oss_mbb").unwrap().status, Status::Skip);
+
+    // Missing optional OSS driver online -> Warn (non-blocking for minimal installs).
+    let (.., check) = broken(false, "oss_audio", |f| {
+        let pnp = f["online"]["pnp"].as_array_mut().unwrap();
+        let entry = pnp.iter_mut().find(|p| p["key"] == "oss_audio").unwrap();
+        entry["id"] = Value::Null;
+        entry["status"] = Value::Null;
+    });
+    assert_eq!(check.status, Status::Warn);
+    assert!(check.detail.contains("未導入"), "{}", check.detail);
+
+    // Present with Fault -> Fail with problem code.
+    let (.., check) = broken(false, "oss_npu", |f| {
+        let pnp = f["online"]["pnp"].as_array_mut().unwrap();
+        let entry = pnp.iter_mut().find(|p| p["key"] == "oss_npu").unwrap();
+        entry["status"] = json!("Error");
+        entry["problem"] = json!("CM_PROB_FAILED_START");
+    });
+    assert_eq!(check.status, Status::Fail);
+    assert!(check.detail.contains("CM_PROB_FAILED_START"), "{}", check.detail);
 }
 
 #[test]
@@ -632,10 +836,12 @@ fn legacy_online_json_without_new_fields_deserializes() {
     let mut facts = healthy_example(false);
     let online = facts["online"].as_object_mut().unwrap();
     online.remove("adsp");
+    online.remove("opt_in_pnp");
     online.remove("qup");
     online.remove("fingerprint");
     let (_, report) = report_of(&facts);
     assert_eq!(report.check("disable_QCOM0A1B").unwrap().status, Status::Warn);
+    assert_eq!(report.check("disable_QCOM0AB0").unwrap().status, Status::Warn);
     assert_eq!(report.check("qup_oss").unwrap().status, Status::Skip);
     assert_eq!(report.check("fingerprint").unwrap().status, Status::Skip);
 }

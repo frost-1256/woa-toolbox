@@ -8,7 +8,7 @@ Qualcomm Windows on ARM 端末を診断・修復・復旧するデスクトッ�
 
 | プロファイル ID | 対象モデル | 備考 |
 |---|---|---|
-| `spacewar-8-128` (`spacewar`) | Nothing Phone (1) — **RAM 8GB / UFS 128GB 専用** | 検証済みフル対応（Doctor 31 項目・Epinephrine・OSS QUPv3・指紋認証・UEFI） |
+| `spacewar-8-128` (`spacewar`) | Nothing Phone (1) — **RAM 8GB / UFS 128GB 専用** | 検証済みフル対応（Windows 11 22H2 & 26H2・Doctor 54 項目・v38 RELEASE UEFI・UFS 3 層保護・Epinephrine・フル OSS ドライバー群） |
 | `spacewar-8-256` | Nothing Phone (1) — RAM 8GB / UFS 256GB | 256GB UFS バリアント用の別容量プロファイル |
 | `spacewar-12-256` | Nothing Phone (1) — RAM 12GB / UFS 256GB | 12GB RAM / 256GB UFS バリアント用の別容量プロファイル |
 | `vili` | Xiaomi 11T Pro (SM8350) | 汎用 WoA 診断・Akatsuki Epinephrine (`AKAT8350`)・OSS QUPv3・UEFI/GPT 管理 |
@@ -21,9 +21,9 @@ Recovery で接続すると LUN 0 のディスク容量とセクタサイズも�
 | 画面 | 内容 |
 |---|---|
 | ホーム | 端末の検出とモード判定、再起動、リカバリの Mass Storage 有効化 |
-| ドクター | 端末の Windows を 31 項目で診断し、既知の問題を修復（ADSP・OSS QUPv3・指紋認証に対応）。Wi-Fi とレジストリ構成の保存と復元 |
+| ドクター | 端末の Windows（22H2 / 26H2）を 54 項目で診断し、既知の問題を修復（HalExtQCWdogTimer 保護・UFS 3 層保護・BitLocker / 電源安全設定・ADSP / CDSP・WLAN `00228`/`00816`・OSS QUPv3・指紋認証・全 16 種 OSS ドライバーに対応）。Wi-Fi とレジストリ構成の保存と復元 |
 | GPU ドライバー | Akatsuki Epinephrine の状態、WDDM モード、`umd.cfg`、WARP 緊急フォールバック、ログ |
-| UEFI | イメージの管理、GitHub Actions からのダウンロード、RAM からの起動 |
+| UEFI | イメージの管理、GitHub Actions からのダウンロード（`uefi-spacewar-RELEASE` 優先＋旧 `uefi-spacewar` フォールバック・v38 26H2 KEP + `UfsGuardDxe` 判定）、RAM からの起動 |
 | パーティション | GPT の検証、バックアップと復元、LineageOS に戻す、Windows のインストール |
 | ログと設定 | 実行したコマンドと結果の記録、書き出し、接続の設定 |
 

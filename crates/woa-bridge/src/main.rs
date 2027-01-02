@@ -734,6 +734,12 @@ impl Bridge {
         {
             tags.push(tag.to_owned());
         }
+        if build.recommended_fix == Some(true)
+            && let Some(tag) = profile.uefi.recommended_tag.as_deref().filter(|t| !t.is_empty())
+            && !tags.iter().any(|t| t == tag)
+        {
+            tags.push(tag.to_owned());
+        }
         let source = format!("{} #{} ({})", profile.uefi.repository, build.run_number, build.branch);
         let entry = self.library().add(&build.image_name(), &bytes, tags, Some(source))?;
         let images = self.library().list()?;
@@ -1183,7 +1189,7 @@ mod tests {
         assert!(info["result"]["variant_warning"].is_null());
 
         let doc = call(&mut b, "doctor.run", json!({ "mode": "offline", "win_drive": "R:", "esp_drive": "Y:" }));
-        assert_eq!(doc["result"]["report"]["checks"].as_array().unwrap().len(), 31);
+        assert_eq!(doc["result"]["report"]["checks"].as_array().unwrap().len(), 54);
 
         let gpu = call(&mut b, "gpu.status", json!({ "mode": "offline", "win_drive": "R:" }));
         assert_eq!(gpu["result"]["state"]["driver"]["status"], "PASS");

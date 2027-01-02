@@ -31,7 +31,7 @@ public sealed class BridgeClientTests
         Assert.True(info.Gpt!.CopiesMatch);
 
         var doctor = await client.CallAsync<DoctorResultDto>("doctor.run", new { mode = "offline", win_drive = "R:", esp_drive = "Y:" });
-        Assert.Equal(31, doctor.Report.Checks.Count);
+        Assert.Equal(54, doctor.Report.Checks.Count);
         Assert.True(doctor.Summary.Fail > 0);
 
         var gpu = await client.CallAsync<GpuResultDto>("gpu.status", new { mode = "offline", win_drive = "R:" });
