@@ -1,6 +1,6 @@
 # WoA Toolbox
 
-Qualcomm Windows on ARM 端末を診断・修復・復旧するデスクトップアプリです。Windows ではネイティブ **WinUI 3 (.NET 10 / Windows App SDK 1.8)** フロントエンド + Rust コア（`woa-core` / `woa-bridge`）で動作し、Linux では既存の `egui`（`woa-gui`）フロントエンドも引き続き利用できます。設計と安全の考え方は [DESIGN.md](DESIGN.md) を読んでください。
+Qualcomm Windows on ARM 端末を診断・修復・復旧するデスクトップアプリです。Windows ではネイティブ WinUI 3 (.NET 10 / Windows App SDK 1.8) フロントエンド + Rust コア（`woa-core` / `woa-bridge`）で動作し、Linux では `egui`（`woa-gui`）フロントエンドを利用できます。設計と安全モデルは [DESIGN.md](DESIGN.md) を参照してください。
 
 ## 対応デバイス（デバイスプロファイル制）
 
@@ -8,24 +8,24 @@ Qualcomm Windows on ARM 端末を診断・修復・復旧するデスクトッ�
 
 | プロファイル ID | 対象モデル | 備考 |
 |---|---|---|
-| `spacewar-8-128` (`spacewar`) | Nothing Phone (1) — **RAM 8GB / UFS 128GB 専用** | 検証済みフル対応（Windows 11 22H2 & 26H2・Doctor 54 項目・v38 RELEASE UEFI・UFS 3 層保護・Epinephrine・フル OSS ドライバー群） |
-| `spacewar-8-256` | Nothing Phone (1) — RAM 8GB / UFS 256GB | 256GB UFS バリアント用の別容量プロファイル |
-| `spacewar-12-256` | Nothing Phone (1) — RAM 12GB / UFS 256GB | 12GB RAM / 256GB UFS バリアント用の別容量プロファイル |
+| `spacewar-8-128` (`spacewar`) | Nothing Phone (1) — RAM 8GB / UFS 128GB 専用 | 検証済みフル対応（Windows 11 22H2 & 26H2・Doctor 54 項目・v38 UEFI・UFS 3 層保護・Epinephrine・OSS ドライバー群） |
+| `spacewar-8-256` | Nothing Phone (1) — RAM 8GB / UFS 256GB | 256GB UFS バリアント用プロファイル |
+| `spacewar-12-256` | Nothing Phone (1) — RAM 12GB / UFS 256GB | 12GB RAM / 256GB UFS バリアント用プロファイル |
 | `vili` | Xiaomi 11T Pro (SM8350) | 汎用 WoA 診断・Akatsuki Epinephrine (`AKAT8350`)・OSS QUPv3・UEFI/GPT 管理 |
 | `generic-qcom-woa` | 汎用 Qualcomm WoA | 未知の Snapdragon WoA 端末向けフォールバック |
 
-Recovery で接続すると LUN 0 のディスク容量とセクタサイズも照合し、128GB モデル用プロファイルと 256GB 端末を取り違えた場合は警告を表示します。オンライン診断では利用可能 RAM も照合します。カスタムプロファイルの書き方は [docs/PROFILES.md](docs/PROFILES.md) を参照してください。
+Recovery 接続時は LUN 0 のディスク容量とセクタサイズを、オンライン診断時は利用可能 RAM を照合し、容量バリアントの取り違えを警告します。カスタムプロファイルの作成方法は [docs/PROFILES.md](docs/PROFILES.md) を参照してください。
 
 ## できること
 
 | 画面 | 内容 |
 |---|---|
 | ホーム | 端末の検出とモード判定、再起動、リカバリの Mass Storage 有効化 |
-| ドクター | 端末の Windows（22H2 / 26H2）を 54 項目で診断し、既知の問題を修復（HalExtQCWdogTimer 保護・UFS 3 層保護・BitLocker / 電源安全設定・ADSP / CDSP・WLAN `00228`/`00816`・OSS QUPv3・指紋認証・全 16 種 OSS ドライバーに対応）。Wi-Fi とレジストリ構成の保存と復元 |
+| ドクター | Windows（22H2 / 26H2）の 54 項目診断・修復（Wdog/UFS 保護、電源安全設定、ADSP/CDSP、WLAN、QUPv3、指紋、OSS ドライバー 16 種）、Wi-Fi・レジストリ構成の保存と復元 |
 | GPU ドライバー | Akatsuki Epinephrine の状態、WDDM モード、`umd.cfg`、WARP 緊急フォールバック、ログ |
-| UEFI | イメージの管理、GitHub Actions からのダウンロード（`uefi-spacewar-RELEASE` 優先＋旧 `uefi-spacewar` フォールバック・v38 26H2 KEP + `UfsGuardDxe` 判定）、RAM からの起動 |
-| パーティション | GPT の検証、バックアップと復元、LineageOS に戻す、Windows のインストール |
-| ログと設定 | 実行したコマンドと結果の記録、書き出し、接続の設定 |
+| UEFI | イメージ管理、GitHub Actions からの取得（`uefi-spacewar-RELEASE` 優先・v38 ベースライン判定）、RAM 起動 |
+| パーティション | GPT の検証、バックアップと復元、LineageOS 復旧、Windows のインストール |
+| ログと設定 | 実行コマンドと結果の記録・書き出し、接続とプロファイルの設定 |
 
 変更をともなう操作は、必ず「計画 → 内容の確認 → 実行」の順に進みます。
 
@@ -48,7 +48,7 @@ dotnet build winui\WoaToolbox.WinUI\WoaToolbox.WinUI.csproj -c Release -r win-ar
 cargo build --workspace --release
 ```
 
-`target/release/` に次の 3 つができます（Linux では拡張子なし）。
+`target/release/` に次の 3 つが生成されます（Linux では拡張子なし）。
 
 - `woa-toolbox-bridge.exe` — WinUI 3 用 JSON-RPC 2.0 バックエンド
 - `woa-toolbox-gui.exe` — クロスプラットフォーム / Linux 用 egui デスクトップアプリ
@@ -57,11 +57,11 @@ cargo build --workspace --release
 ## 使う前に
 
 - `adb` と `fastboot` を `PATH` に置くか、「ログと設定」で場所を指定します。
-- オフラインの診断と修復には管理者の権限が必要です。足りないときは、画面のボタンで管理者として開き直せます。
-- WinRM で使う資格情報は、PowerShell の `Get-Credential | Export-Clixml phone_cred.xml` で作ります。アプリが保存するのはファイルの場所だけです。
-- UEFI のダウンロードには GitHub トークン（Actions の読み取り権限）が必要です。トークンは保存しません。毎回の入力を省くときは、環境変数 `WOA_GITHUB_TOKEN` に設定します。
-- Linux では Noto Sans CJK などの日本語フォントを入れてください。ほかのフォントを使うときは、環境変数 `WOA_TOOLBOX_FONT` にファイルを指定します。
-- Linux で使えるのは adb、fastboot、UEFI の機能です。Windows の診断と修復には Windows の PC が必要です。
+- オフラインの診断と修復には管理者権限が必要です。不足時は画面のボタンから管理者として再起動できます。
+- WinRM 用の資格情報は PowerShell の `Get-Credential | Export-Clixml phone_cred.xml` で作成します。アプリが保存するのはファイルパスのみです。
+- UEFI のダウンロードには GitHub トークン（Actions 読み取り権限）が必要です。トークンは保存しません。毎回の入力を省く場合は環境変数 `WOA_GITHUB_TOKEN` に設定します。
+- Linux では Noto Sans CJK などの日本語フォントを導入してください。別フォントを使う場合は環境変数 `WOA_TOOLBOX_FONT` にファイルを指定します。
+- Linux で利用できるのは adb、fastboot、UEFI の機能です。Windows の診断と修復には Windows PC が必要です。
 
 データの保存先は Windows では `%APPDATA%\woa-toolbox`、Linux では `~/.local/share/woa-toolbox` です。環境変数 `WOA_TOOLBOX_DATA` で変更できます。
 
@@ -75,11 +75,11 @@ cargo build --workspace --release
 cargo run -p woa-gui -- --demo
 ```
 
-模擬の端末で動きます。外部のコマンドも通信も使いません。`--screenshot <フォルダ>` を付けると、全画面の画像を保存して終了します。
+模擬の端末で動作し、外部コマンドも通信も使いません。`--screenshot <フォルダ>` を付けると全画面の画像を保存して終了します。
 
 ## MCP サーバー
 
-標準入出力の JSON-RPC 2.0 で動きます。設定の例です。
+標準入出力の JSON-RPC 2.0 で動作します。設定例：
 
 ```json
 {
@@ -100,7 +100,7 @@ cargo run -p woa-gui -- --demo
 | `plan_repair` / `plan_fastboot_boot` / `plan_backup` | 操作計画の作成 |
 | `get_operation_log` | 最新セッションのログ |
 
-このサーバーには計画を実行する機能がありません。実行できるのは、画面で内容を確認したときだけです。
+このサーバーには計画を実行する機能がありません。実行できるのは画面で内容を確認したときだけです。
 
 ## テスト
 
@@ -113,8 +113,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 dotnet test winui\WoaToolbox.Core.Tests\WoaToolbox.Core.Tests.csproj
 ```
 
-テストは模擬の端末だけを使い、`adb` と `fastboot` は呼びません。Windows では、埋め込みの PowerShell スクリプトも `HKCU\Software` の使い捨てキーに対して実際に動かします。
+テストは模擬の端末のみを使い、`adb` と `fastboot` は呼びません。Windows では埋め込みの PowerShell スクリプトも `HKCU\Software` の使い捨てキーに対して実際に実行します。
 
 ## 以前の版
 
-Flutter 版（1.x）はタグ `archive/flutter-v1` にあります。1.x で作ったパーティションのバックアップは、この版でも読み込めます。
+Flutter 版（1.x）はタグ `archive/flutter-v1` にあります。1.x で作成したパーティションバックアップはこの版でも読み込めます。
